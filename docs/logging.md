@@ -467,6 +467,7 @@ INFO  account@example.com  事件流恢复 | 模型=gemini-3.8-flash-high | 停�
 | `gpt-oss-120b` | 0.09 | 0.09 | 0.36 | — |
 | `gemini-4-carbon`、`gemini-pro-orchestrator` | 2 / 4 | 0.10 / 0.20 | 10 / 20 | 2026-12-01 PST 起切换后档 |
 | `gemini-4-argon`、`gemini-pro-orchestrator-argon` | 2 / 4 | 0.10 / 0.20 | 10 / 20 | 2026-12-01 PST 起切换后档 |
+| `gemini-4-neon`、`gemini-pro-orchestrator-neon` | 3 | 0.15 | 15 | — |
 | `gemini-4-hydrogen`、`gemini-flash-worker-agy` | 1.50 | 0.075 | 7.50 | — |
 | `gemini-3.8-flash` | 0.75 / 1.50 | 0.075 / 0.15 | 3.75 / 7.50 | 2027-01-01 PST 起切换后档 |
 | `gemini-3.5-flash`、`gemini-3-flash-agent` | 1.50 | 0.15 | 9 | — |

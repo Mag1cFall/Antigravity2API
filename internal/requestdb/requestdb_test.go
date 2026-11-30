@@ -465,6 +465,8 @@ func TestCost(t *testing.T) {
 		{"gemini-2.5-pro", 1_000_000, 0, 1_000_000, 17.5, true},
 		{"gemini-2.5-pro", 100_000, 0, 0, 0.125, true},
 		{"claude-opus-4-6-thinking", 1_000_000, 1_000_000, 0, 0.50, true},
+		{"gemini-4-neon-xhigh", 2_000_000, 1_000_000, 1_000_000, 18.15, true},
+		{"gemini-pro-orchestrator-neon", 1_000_000, 0, 1_000_000, 18, true},
 		{"gemini-4-hydrogen-xhigh", 1_000_000, 1_000_000, 1_000_000, 7.575, true},
 		{"gemini-flash-worker-agy", 1_000_000, 0, 0, 1.50, true},
 		{"gpt-6-astra", 1_000_000, 0, 0, 0, false},
