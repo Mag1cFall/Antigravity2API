@@ -44,7 +44,7 @@ export function QuotaLine({
           <Tooltip label={fill(m.resetAt, { time: formatFullDateTime(new Date(reset), locale) })}>
             <span
               className={
-                'col-span-2 col-start-2 truncate font-mono text-foreground-subtle @min-[200px]:col-span-1 @min-[200px]:col-start-auto ' +
+                'col-span-2 col-start-2 font-mono whitespace-nowrap text-foreground-subtle @min-[200px]:col-span-1 @min-[200px]:col-start-auto ' +
                 (compact ? 'max-sm:hidden' : '')
               }
             >

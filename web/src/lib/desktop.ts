@@ -31,3 +31,22 @@ export function windowControl(action: WindowAction) {
 
 // maximisedEvent 是桌面壳通知窗口最大化状态变化的页面事件
 export const maximisedEvent = 'desktop:maximised'
+
+// showDockIcon 让 macOS 桌面版立即显示或隐藏 Dock 图标
+export function showDockIcon(visible: boolean) {
+  window._wails?.invoke('desktop:dock:' + (visible ? 'show' : 'hide'))
+}
+
+// pickFolder 经桌面壳打开系统选择文件夹对话框，从 start 开始，返回所选路径，取消时为空串
+export function pickFolder(title: string, start: string): Promise<string> {
+  return new Promise((resolve) => {
+    window.addEventListener(
+      'desktop:picked',
+      (event) => {
+        resolve((event as CustomEvent<string>).detail)
+      },
+      { once: true },
+    )
+    window._wails?.invoke('desktop:pick:' + JSON.stringify({ title, start }))
+  })
+}

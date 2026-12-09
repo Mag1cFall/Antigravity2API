@@ -1,24 +1,94 @@
 package prompt
 
 import (
-	_ "embed"
+	"embed"
 	"fmt"
 	"io"
+	"io/fs"
 	"slices"
 	"strings"
+	"sync"
 	"text/template"
 
 	"github.com/Mag1cFall/Antigravity2API/internal/antigravity"
 )
 
 var (
-	//go:embed official.txt
-	official string
+	//go:embed profiles/*/official.txt
+	officialProfilesFS embed.FS
 	//go:embed templates/full.user.tmpl
 	fullUser string
 	//go:embed templates/medium.user.tmpl
 	mediumUser string
 )
+
+// versionPrompt 保存单个官方客户端版本的段模板与内置三档模板
+type versionPrompt struct {
+	sections []Section
+	parsed   map[string]*template.Template
+	names    []string
+	builtins map[Tier]Custom
+}
+
+// versionPrompts 按客户端版本号缓存官方段模板与内置三档模板
+var versionPrompts = loadVersionPrompts()
+
+// loadVersionPrompts 解析 profiles/*/official.txt 为各版本的官方段与内置档位
+func loadVersionPrompts() map[string]versionPrompt {
+	out := make(map[string]versionPrompt)
+	names, err := fs.Glob(officialProfilesFS, "profiles/*/official.txt")
+	if err != nil {
+		panic(err)
+	}
+	for _, path := range names {
+		parts := strings.Split(path, "/")
+		if len(parts) != 3 {
+			continue
+		}
+		ver := parts[1]
+		raw, err := officialProfilesFS.ReadFile(path)
+		if err != nil {
+			panic(err)
+		}
+		sections, parsed := parseSections(strings.ReplaceAll(string(raw), "\r\n", "\n"))
+		secNames := make([]string, len(sections))
+		for i, sec := range sections {
+			secNames[i] = sec.Name
+		}
+		out[ver] = versionPrompt{
+			sections: sections,
+			parsed:   parsed,
+			names:    secNames,
+			builtins: map[Tier]Custom{
+				TierFull:       {System: joinFrom(sections, secNames, secNames...), User: fullUser},
+				TierMedium:     {System: joinFrom(sections, secNames, "identity", "guidelines", "communication_style"), User: mediumUser},
+				TierAggressive: {System: joinFrom(sections, secNames, "identity")},
+			},
+		}
+	}
+	if _, ok := out[antigravity.DefaultClientVersion]; !ok {
+		panic("missing default prompt profile: " + antigravity.DefaultClientVersion)
+	}
+	return out
+}
+
+// promptFor 返回指定版本的提示词档案，缺省回退到默认版本
+func promptFor(version string) versionPrompt {
+	if p, ok := versionPrompts[version]; ok {
+		return p
+	}
+	return versionPrompts[antigravity.DefaultClientVersion]
+}
+
+// ActiveSections 返回当前生效客户端版本的官方段模板原文
+func ActiveSections() []Section {
+	return promptFor(antigravity.ClientVersion()).sections
+}
+
+// ActiveBuiltins 返回当前生效客户端版本的内置三档模板
+func ActiveBuiltins() map[Tier]Custom {
+	return promptFor(antigravity.ClientVersion()).builtins
+}
 
 const (
 	// featuredSection 为推荐插件段的段名，没有推荐插件时该段为空
@@ -34,18 +104,8 @@ const (
 // clientSuffix 为 system 模板中接在官方段之后的客户端系统提示，与官方段隔一个空行
 const clientSuffix = "{{if .Client}}\n\n{{.Client}}{{end}}"
 
-// Sections 为按官方顺序排列的官方段模板原文，officialSections 为各段解析后的模板
-var Sections, officialSections = parseSections(official)
-
-// SectionNames 为官方原文中的段名顺序
-var SectionNames = sectionNames()
-
-// Builtins 为内置三档的模板
-var Builtins = map[Tier]Custom{
-	TierFull:       {System: join(SectionNames...), User: fullUser},
-	TierMedium:     {System: join("identity", "guidelines", "communication_style"), User: mediumUser},
-	TierAggressive: {System: join("identity")},
-}
+// Builtins 为默认客户端版本内置三档的模板
+var Builtins = promptFor(antigravity.DefaultClientVersion).builtins
 
 // previewData 为预览使用的会话、设备与模型，客户端系统提示与用户消息为占位文字
 var previewData = systemData{
@@ -94,15 +154,24 @@ func (d systemData) PlanExecute() bool {
 	return ok
 }
 
+// modelTemplates 缓存按服务端模板原文解析好的模板，避免每次请求重复解析
+var modelTemplates sync.Map
+
 // ModelTemplate 以官方客户端的执行配置渲染所选目录条目中替换 name 段正文的服务端模板，条目没有该模板时返回空串
 func (d systemData) ModelTemplate(name string) (string, error) {
 	source := d.model.ModelExperiments.Experiments[templatePrefix+name].StringValue
 	if source == "" {
 		return "", nil
 	}
-	t, err := parse(templatePrefix+name, source)
-	if err != nil {
-		return "", err
+	var t *template.Template
+	if cached, ok := modelTemplates.Load(source); ok {
+		t = cached.(*template.Template)
+	} else {
+		var err error
+		if t, err = parse(templatePrefix+name, source); err != nil {
+			return "", err
+		}
+		modelTemplates.Store(source, t)
 	}
 	return execute(t, templateData{systemData: d})
 }
@@ -122,9 +191,15 @@ type Composer struct {
 	user   *template.Template
 }
 
-// New 返回档位对应的 Composer，内置三档用 Builtins 的模板，自定义档用 custom 的模板
+// New 返回当前生效客户端版本档位对应的 Composer，内置三档用该版本的模板，自定义档用 custom 的模板
 func New(tier Tier, custom Custom) (*Composer, error) {
-	source, ok := Builtins[tier]
+	return NewForVersion(antigravity.ClientVersion(), tier, custom)
+}
+
+// NewForVersion 返回指定客户端版本与档位对应的 Composer
+func NewForVersion(version string, tier Tier, custom Custom) (*Composer, error) {
+	builtins := promptFor(version).builtins
+	source, ok := builtins[tier]
 	if tier == TierCustom {
 		source = custom
 	} else if !ok {
@@ -146,9 +221,14 @@ func New(tier Tier, custom Custom) (*Composer, error) {
 	return c, nil
 }
 
-// Render 以预览数据渲染档位的系统指令与首轮 user 消息
+// Render 以预览数据渲染当前生效客户端版本档位的系统指令与首轮 user 消息
 func Render(tier Tier, custom Custom) (Preview, error) {
-	c, err := New(tier, custom)
+	return RenderForVersion(antigravity.ClientVersion(), tier, custom)
+}
+
+// RenderForVersion 以预览数据渲染指定客户端版本与档位的系统指令与首轮 user 消息
+func RenderForVersion(version string, tier Tier, custom Custom) (Preview, error) {
+	c, err := NewForVersion(version, tier, custom)
 	if err != nil {
 		return Preview{}, err
 	}
@@ -213,11 +293,17 @@ func osName(os string) string {
 	return os
 }
 
-// SectionTokens 返回以所选目录条目、会话、设备档案、推荐插件段的货架正文与布尔实验开关渲染的各官方段按 ceil(UTF-8 字节数/3) 计的 token 数，键为段名，不输出的段为 0
+// SectionTokens 返回当前生效客户端版本各官方段按 ceil(UTF-8 字节数/3) 计的 token 数，键为段名，不输出的段为 0
 func SectionTokens(model antigravity.CatalogModel, conversation string, device antigravity.Device, plugins string, experiments map[string]bool) map[string]int {
+	return SectionTokensForVersion(antigravity.ClientVersion(), model, conversation, device, plugins, experiments)
+}
+
+// SectionTokensForVersion 返回指定客户端版本各官方段按 ceil(UTF-8 字节数/3) 计的 token 数
+func SectionTokensForVersion(version string, model antigravity.CatalogModel, conversation string, device antigravity.Device, plugins string, experiments map[string]bool) map[string]int {
 	data := deviceData(model, conversation, device, plugins, experiments)
-	tokens := make(map[string]int, len(officialSections))
-	for name, section := range officialSections {
+	parsed := promptFor(version).parsed
+	tokens := make(map[string]int, len(parsed))
+	for name, section := range parsed {
 		text, _ := execute(section, data)
 		text = strings.TrimPrefix(text, "\n")
 		tokens[name] = (len(text) + 2) / 3
@@ -309,20 +395,11 @@ func parseSections(text string) ([]Section, map[string]*template.Template) {
 	return sections, parsed
 }
 
-// sectionNames 返回 Sections 的段名
-func sectionNames() []string {
-	names := make([]string, len(Sections))
-	for index, section := range Sections {
-		names[index] = section.Name
-	}
-	return names
-}
-
-// join 返回按 names 的顺序以换行连接各官方段原文、末尾接客户端系统提示的 system 模板，推荐插件段与它之前的换行只在有货架正文时输出
-func join(names ...string) string {
+// joinFrom 返回按 names 的顺序以换行连接各官方段原文、末尾接客户端系统提示的 system 模板，推荐插件段与它之前的换行只在有货架正文时输出
+func joinFrom(sections []Section, sectionNames []string, names ...string) string {
 	var out strings.Builder
 	for index, name := range names {
-		source := Sections[slices.Index(SectionNames, name)].Source
+		source := sections[slices.Index(sectionNames, name)].Source
 		switch {
 		case index == 0:
 			out.WriteString(source)

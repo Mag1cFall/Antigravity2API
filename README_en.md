@@ -4,19 +4,6 @@
 
 Turns the Agent models of Google Antigravity into OpenAI, Claude and Gemini compatible APIs.
 
-<table>
-  <tr>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.webp"><img src="docs/images/dashboard-light.webp" alt="Dashboard"></picture><br><b>Dashboard</b><br>Quota, requests</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/accounts-dark.webp"><img src="docs/images/accounts-light.webp" alt="Accounts"></picture><br><b>Accounts</b><br>Quota, state, device</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/connect-dark.webp"><img src="docs/images/connect-light.webp" alt="Connect"></picture><br><b>Connect</b><br>Client setup</td>
-  </tr>
-  <tr>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/models-dark.webp"><img src="docs/images/models-light.webp" alt="Models"></picture><br><b>Models</b><br>Live catalog</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/usage-dark.webp"><img src="docs/images/usage-light.webp" alt="Usage"></picture><br><b>Usage</b><br>Requests, tokens</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/prompt-dark.webp"><img src="docs/images/prompt-light.webp" alt="System prompt"></picture><br><b>System prompt</b><br>Four tiers</td>
-  </tr>
-</table>
-
 ## Features
 
 - **OpenAI compatible**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`, `/v1/images`, `/v1/audio`, `/v1/files`
@@ -44,23 +31,18 @@ Turns the Agent models of Google Antigravity into OpenAI, Claude and Gemini comp
 
 ## Supported Models
 
-| Model ID | Name | Thinking levels |
-| --- | --- | --- |
-| `gemini-4-neon` | Gemini 4 Neon | Low, Medium, High, XHigh |
-| `gemini-4-carbon` | Gemini 4 Carbon | Low, Medium, High |
-| `gemini-4-argon` | Gemini 4 Argon | Low, Medium, High |
-| `gemini-4-hydrogen` | Gemini 4 Hydrogen | Low, Medium, High, XHigh |
-| `gemini-pro-orchestrator-neon` | Orchestrator (Neon) | — |
-| `gemini-pro-orchestrator` | Orchestrator (Carbon) | — |
-| `gemini-pro-orchestrator-argon` | Orchestrator (Argon) | — |
-| `gemini-3.8-flash` | Gemini 3.8 Flash | Low, Medium, High |
-| `claude-opus-5-5` | Claude Opus 5.5 | Low, Medium, High |
-| `claude-sonnet-5-5` | Claude Sonnet 5.5 | Low, Medium, High |
-| `gpt-oss-120b` | GPT-OSS 120B | Medium |
+Available models follow each account's Antigravity model catalog; the Models page of the admin UI lists every current model with its thinking levels and capabilities:
+
+| Category | Examples |
+| --- | --- |
+| Gemini Agent models | `gemini-4-neon`, `gemini-4-hydrogen` |
+| Orchestrator | `gemini-pro-orchestrator-neon` |
+| Claude | `claude-opus-5-5`, `claude-sonnet-5-5` |
+| Image generation and speech transcription | `gemini-3.1-flash-image`, `proactive-observer-v10` |
 
 The service reads the Antigravity model catalog of every account at startup and saves it to `RUNTIME_DIR/catalogs/`; `/v1/models` is authoritative once it runs:
 
-- The table lists the Agent models of the official model picker; entries with thinking levels carry their available and default levels: `supported_reasoning_levels` and `default_reasoning_level` in OpenAI format, `thinking_levels` and `default_thinking_level` in Anthropic format, `thinkingLevels` and `defaultThinkingLevel` in Gemini format
+- Agent models of the official model picker come first; entries with thinking levels carry their available and default levels: `supported_reasoning_levels` and `default_reasoning_level` in OpenAI format, `thinking_levels` and `default_thinking_level` in Anthropic format, `thinkingLevels` and `defaultThinkingLevel` in Gemini format
 - The image generation model (for example `gemini-3.1-flash-image`) and the speech transcription model (for example `proactive-observer-v10`) follow, marked with `image_generation` and `transcription`
 - Other usable catalog entries are published with their catalog IDs, such as `claude-sonnet-4-6` and `claude-opus-4-6-thinking` on Pro accounts
 - After a restart, `/v1/models` serves saved catalogs until accounts finish initializing; models only present on still-initializing accounts return 503
@@ -109,7 +91,7 @@ Add an account first:
 ./antigravity2api login
 ```
 
-`login` opens Google authorization in the system browser, saves the account to `auth/<email>/`, and initializes it in the official client order at startup. On headless hosts (such as over SSH), sign in with an authorization code:
+`login` opens Google authorization in the system browser, saves the account to `auth/<email>/`, and initializes it in the official client order at startup; the terminal also accepts a paste, so when the browser is on another machine, paste the `http://localhost` address from the address bar after signing in. On headless hosts (such as over SSH), sign in with an authorization code:
 
 ```bash
 ./antigravity2api login --code
@@ -251,7 +233,7 @@ GET    /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateCon
 - **Access and sign-in**: open `http://127.0.0.1:8017/` for the admin UI (backed by `/api/*`); loopback access requires no sign-in, while setting `ADMIN_AUTH_ENABLED=true`, `ADMIN_USERNAME` and `ADMIN_PASSWORD` enables remote sign-in
 - **Reverse proxy**: forward `Host` unchanged (`proxy_set_header Host $http_host;` in nginx) so the admin UI recognizes remote access by host and requires sign-in
 - **Settings activation**: settings saved in the UI write back to `.env`; `LISTEN`, `AUTH_DIR` and `RUNTIME_DIR` take effect after restart, all other settings on the next request
-- **Online update**: the About section of Settings displays the latest GitHub release; upon confirmation, the app downloads the platform package through `PROXY`, verifies SHA-256, replaces the binary and restarts (Docker deployments update via the image)
+- **Online update**: the About section of Settings displays the latest GitHub release; upon confirmation, the app downloads the platform package through `PROXY`, replaces the binary and restarts (Docker deployments update via the image)
 
 ## Client Setup
 
@@ -259,6 +241,7 @@ OpenAI SDKs use the base URL `http://127.0.0.1:8017/v1`; Anthropic and Google Ge
 
 - The Connect page generates ready-to-copy configs for Claude Code, Codex, OpenCode, OpenClaw, Magpie, pi, omp, dsh, Cherry Studio and curl from the current address, API key and live catalog
 - OpenCode, OpenClaw, pi, omp, dsh and Cherry Studio support protocol selection; Claude Code, Codex, OpenCode, OpenClaw, pi, Cherry Studio and Magpie include one-click import links
+- When the Connect page is opened on the computer running the service, Claude Code, Codex and OpenCode can be written straight into their local config files: only the keys needed for this service change, the original file is backed up in the same folder (`<file name>.antigravity2api.bak`), and Restore puts those keys back to their values from before the write while keeping every other change made to the file since
 - The Connect page also lists all endpoints and common capabilities with key parameters, curl examples and official documentation links
 
 ```bash
@@ -266,7 +249,7 @@ curl http://127.0.0.1:8017/v1/chat/completions \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gemini-3.8-flash",
+    "model": "gemini-4-hydrogen",
     "messages": [{"role": "user", "content": "Hello"}],
     "reasoning_effort": "medium",
     "stream": true
@@ -282,12 +265,12 @@ export ANTHROPIC_MODEL=claude-opus-5-5
 claude
 ```
 
-Map the small model name used by Claude Code background tasks to a catalog model with `MODEL_MAPPING`, for example `MODEL_MAPPING=claude-haiku-5-5:gemini-3.8-flash-low`. The "Model mapping" tab on the Models page adds and edits entries row by row.
+Map the small model name used by Claude Code background tasks to a catalog model with `MODEL_MAPPING`, for example `MODEL_MAPPING=claude-haiku-5-5:gemini-4-hydrogen-low`. The "Model mapping" tab on the Models page adds and edits entries row by row.
 
 Codex (`~/.codex/config.toml`):
 
 ```toml
-model = "gemini-3.8-flash"
+model = "gemini-4-hydrogen"
 model_provider = "antigravity"
 
 [model_providers.antigravity]
@@ -320,25 +303,34 @@ Google rejects requests whose system prompt contains certain client identity sen
 | Variable | Description | Default |
 | --- | --- | --- |
 | `LISTEN` | Listen address for public API, admin API and admin UI | `127.0.0.1:8017` |
+| `OPEN_UI` | Open the admin UI in the browser after CLI startup (`true` or `false`; explicit `--open-ui` takes precedence) | unset (opens when started without arguments) |
 | `API_KEYS` | Public API keys, comma separated | empty |
 | `API_KEY_ACCOUNTS` | Accounts bound to API keys (`key:account\|account`, comma separated) | empty |
 | `API_KEY_NAMES` | Display names for API keys (`key:name`, comma separated) | empty |
 | `AUTH_DIR` | Account directory | `auth` |
 | `RUNTIME_DIR` | Runtime data directory (ledger, logs, files, media, conversations and catalogs) | `runtime` |
+| `HIDE_DOCK_ICON` | macOS desktop app shows its icon only in the menu bar, not in the Dock | `false` |
+| `CLIENT_VERSION` | Official Antigravity client version presented to upstream: `2.39.0` or `2.38.0` | `2.39.0` |
 | `PROXY` | Global HTTP, HTTPS or SOCKS5 proxy (comma separated for a pool) | empty |
 | `SYSTEM_PROMPT` | System prompt tier: `full`, `medium`, `aggressive`, `custom` | `full` |
 | `SYSTEM_PROMPT_TEMPLATE` | `custom` system instruction template (use double quotes with `\n` for multi-line) | `medium` tier system instruction |
 | `SYSTEM_PROMPT_USER_TEMPLATE` | `custom` user message template; empty sends messages as is | `medium` tier user wrapper |
 | `REJECTED_RULES` | Custom rejected-sentence rules merged with the auto-updated list (syntax in `rules/rejected.txt`) | empty |
 | `MODEL_MAPPING` | Client model aliases (`alias:model ID`, comma separated) | empty |
+| `MODEL_ACCOUNTS` | Accounts a model may use, each item `model ID:account\|account`; models not listed can use every account. Also selectable from the account count on the Models page | empty |
+| `HIDE_MODELS` | Model IDs not shown in the API, comma separated; they are left out of `/v1/models` and requests return an error saying the model is hidden in settings. Also switchable per model on the Models page | empty |
 | `MEDIA_OUTPUT` | Generated media output mode: `inline` or `url` | `inline` |
 | `MEDIA_BASE_URL` | Service address used in media links, e.g. `https://ai.example.com` | empty |
 | `ACCOUNT_CONCURRENCY` | Concurrent requests per account | `2` |
+| `MAX_ACCOUNT_SWITCHES` | How many times a request moves to another account after a non-quota upstream error such as 403, 5xx or no capacity; `0` disables switching | `3` |
+| `MAX_QUOTA_SWITCHES` | Maximum account switches for quota exhaustion (429) within one request; `off` tries all remaining accounts, `0` disables quota switching, and the last 429 is returned once exceeded | `off` |
+| `ACCOUNT_SWITCH_INTERVAL` | Minimum wait in seconds from a failed account attempt before the next account sends its request; `off` disables waiting | `off` |
 | `ROUTING_STRATEGY` | Routing strategy: `round-robin` or `fill-first` | `round-robin` |
 | `PREFER_LOWER_TIER_MODELS` | Model IDs preferring lower-plan accounts, comma separated | empty |
 | `REQUEST_TIMEOUT` | Maximum wait for the first upstream event and between consecutive events | `5m` |
 | `FIRST_EVENT_HEDGE` | Backup request trigger on slow first token: `auto`, positive integer seconds, or `off` | `auto` |
-| `FIRST_EVENT_HEDGE_MODELS` | Model IDs eligible for backup requests, comma separated | `gemini-4-carbon,gemini-4-argon` |
+| `FIRST_EVENT_HEDGE_MODELS` | Model IDs eligible for backup requests, comma separated | `gemini-4-carbon` |
+| `FIRST_EVENT_TIMEOUT` | Longest time a single attempt waits for its first upstream event after taking an account before cancelling and switching accounts; `off` or a positive integer in seconds | `off` |
 | `NONSTREAM_KEEPALIVE` | Keep-alive newlines for slow non-streaming requests | `true` |
 | `FAKE_STREAM` | Buffer full result before streaming; regenerate on another account on mid-stream failure | `false` |
 | `QUOTA_REFRESH_INTERVAL` | Background quota refresh interval for all accounts (including disabled); min `1m`, `0` disables | `15m` |
@@ -362,7 +354,7 @@ Google rejects requests whose system prompt contains certain client identity sen
 - `FIRST_EVENT_HEDGE` and `FIRST_EVENT_HEDGE_MODELS`: when the primary request stalls before the first token, sends a backup request on an idle account (another account first, otherwise a free slot on the primary account); the first to emit continues while the other is cancelled, and background Responses requests are excluded; `auto` uses each model's 24-hour first-token p95 (skipping models with fewer than 20 samples or requests whose upstream body exceeds the recent p95 size), a positive integer sets seconds, and `off` disables hedging; backup requests count against account quota
 - `NONSTREAM_KEEPALIVE`: when a non-streaming request waits over 10 seconds, sends status 200 and writes a newline every 10 seconds to keep reverse-proxy connections open
 - `QUOTA_RESERVE_PERCENT`: skips an account's quota group when its 5-hour or weekly remaining share is at or below this percentage until that window resets; `0` skips only exhausted groups
-- `WEEKLY_QUOTA_WARMUP`: after each automatic quota refresh, sends `Hi` from ready accounts whose weekly window has not started yet, at most once per account and quota group every 6 days
+- `WEEKLY_QUOTA_WARMUP`: after each automatic quota refresh, sends `Hi` from one ready account whose weekly window has not started yet, taking the remaining accounts one per refresh cycle, at most once per account and quota group every 6 days
 - `LOG_MAX_TOTAL_MB`: keeps `LOG_MAX_TOTAL_MB / 10 − 1` rotated files and removes the oldest beyond that
 - `REQUEST_LOG_BODIES`: stores public request/response bodies and upstream attempt bodies of successful requests (failed upstream attempt bodies are always stored); each is truncated to 64 KiB, keeping the latest 1000 of each
 
@@ -372,12 +364,13 @@ Process environment variables override the same keys in `.env`.
 
 | Command | Purpose |
 | --- | --- |
-| `serve` | Run the service; `--open-ui` opens the admin UI when ready |
+| `serve` | Run the service; `--open-ui` opens the admin UI when ready (takes precedence over `OPEN_UI`) |
 | `login` | Sign in to a Google account and add it to the account store |
 | `import` | Import the account of the local official Antigravity client |
 | `switch <email>` | Switch the local official client to that account of the account store |
 | `accounts` | Read the account directory and list accounts, plans, enabled state and time added |
 | `status` | Show the state of the running service and each account |
+| `health` | Check that the running service answers; used by the Docker health check |
 | `version` | Print the program version |
 
 - `login` flags: defaults to browser sign-in; `--code` signs in with a pasted authorization code; `--remote <address> --token <token>` uploads to a remote service (combinable with `--code`); `--proxy <URL>` sets the sign-in proxy and binds it to the account (`direct` for no proxy, combinable with other flags); `--cloud --provider <name>` signs in locally with Continue with Google Cloud enterprise WIF (cannot combine with `--code` or `--remote`)
@@ -387,7 +380,17 @@ Process environment variables override the same keys in `.env`.
 
 ## Documentation
 
-- [Development Guide](docs/development.md): build environment, project layout, configuration, scheduling, admin API and tests
-- [Protocol Reference](docs/protocol.md): sign-in, initialization, request envelope, companion requests and stream decoding
-- [Logging and Request Ledger](docs/logging.md): log format, event catalog, SQLite ledger, pricing and admin event stream
-- [Reverse Engineering Guide](docs/reverse-engineering.md): capturing, static analysis and aligning with new official client releases
+- [Development and contribution](docs/development.md)
+- [Antigravity Cloud Code protocol reference](docs/protocol.md)
+- [Runtime logs and request ledger](docs/logging.md)
+- [Antigravity official client reverse-engineering guide](docs/reverse-engineering.md)
+
+## 📈 Star History
+
+<a href="https://star-history.com/#Mag1cFall/Antigravity2API&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Mag1cFall/Antigravity2API&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Mag1cFall/Antigravity2API&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=Mag1cFall/Antigravity2API&type=Date" />
+  </picture>
+</a>

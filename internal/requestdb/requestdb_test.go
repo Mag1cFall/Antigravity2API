@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Mag1cFall/Antigravity2API/internal/antigravity"
 )
@@ -27,13 +28,15 @@ func openStore(t *testing.T, path string) *Store {
 	return store
 }
 
-// reopen 关闭账本使排队条目落盘后重新打开
+// reopen 关闭账本使排队条目落盘后重新打开，并同步执行一次过期数据清理
 func reopen(t *testing.T, store *Store, path string) *Store {
 	t.Helper()
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return openStore(t, path)
+	reopened := openStore(t, path)
+	reopened.prune()
+	return reopened
 }
 
 // TestRecordsQueryAndDetail 验证维度筛选、状态码、关键字、游标分页、CSV 导出，以及公开正文与逐次上游正文的读取
@@ -208,6 +211,61 @@ func TestRetentionPrunesExpiredData(t *testing.T) {
 	}
 }
 
+// TestQuotaAndLogRetentionBounds 验证额度快照与日志按各自保留范围清理，保留范围覆盖管理端最长查询范围
+func TestQuotaAndLogRetentionBounds(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requests.db")
+	store := openStore(t, path)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	keepQuota := now.Add(-8 * 24 * time.Hour)
+	dropQuota := now.Add(-QuotaRetention - 48*time.Hour)
+	keepLog := now.Add(-29 * 24 * time.Hour)
+	dropLog := now.Add(-LogRetention - 48*time.Hour)
+	store.RecordLog(Log{Time: keepLog, Level: "WARN", Message: "keep-log"})
+	store.RecordLog(Log{Time: dropLog, Level: "WARN", Message: "drop-log"})
+	store.RecordQuota("a@example.com", []antigravity.QuotaGroup{{Buckets: []antigravity.QuotaBucket{
+		{BucketID: "keep-bucket", Window: "5h", RemainingFraction: 0.9},
+		{BucketID: "drop-bucket", Window: "weekly", RemainingFraction: 0.5},
+	}}})
+	store = reopen(t, store, path)
+	store.db.Exec(`UPDATE quota_snapshots SET time = ? WHERE bucket_id = 'keep-bucket'`, keepQuota.UnixMilli())
+	store.db.Exec(`UPDATE quota_snapshots SET time = ? WHERE bucket_id = 'drop-bucket'`, dropQuota.UnixMilli())
+	store = reopen(t, store, path)
+	defer store.Close()
+
+	ctx := context.Background()
+	logs, _, err := store.Logs(ctx, LogQuery{From: dropLog.Add(-time.Hour), To: now.Add(time.Second), Limit: 10})
+	if err != nil || len(logs) != 1 || logs[0].Message != "keep-log" {
+		t.Fatalf("logs=%+v err=%v", logs, err)
+	}
+	if snapshots, err := store.QuotaSnapshots(ctx, dropQuota.Add(-time.Hour), now.Add(time.Second), "a@example.com"); err != nil || len(snapshots) != 1 || snapshots[0].BucketID != "keep-bucket" {
+		t.Fatalf("snapshots=%+v err=%v", snapshots, err)
+	}
+}
+
+// TestBodyTruncatesAtUTF8Boundary 验证 64 KiB 截断落在多字节中文字符中间时不产生 U+FFFD，并保留原始字节总数
+func TestBodyTruncatesAtUTF8Boundary(t *testing.T) {
+	// 1 字节 ASCII + 22000 个 3 字节中文字符，第 65536 字节恰好切在中文字符中间
+	raw := []byte("a" + strings.Repeat("中", 22000))
+	body := NewBody(raw, raw)
+	if body.RequestSize != int64(len(raw)) || body.ResponseSize != int64(len(raw)) {
+		t.Fatalf("原始字节数丢失：req=%d resp=%d want=%d", body.RequestSize, body.ResponseSize, len(raw))
+	}
+	if !utf8.ValidString(body.Request) || strings.ContainsRune(body.Request, utf8.RuneError) {
+		t.Fatalf("请求正文末尾存在不完整 UTF-8")
+	}
+	if !utf8.ValidString(body.Response) || strings.ContainsRune(body.Response, utf8.RuneError) {
+		t.Fatalf("响应正文末尾存在不完整 UTF-8")
+	}
+	if len(body.Request) > BodyLimit || len(body.Request) < BodyLimit-utf8.UTFMax {
+		t.Fatalf("截断长度异常：%d", len(body.Request))
+	}
+	// 模拟中间件已截到恰好 BodyLimit 字节再调用 TrimBody 的路径
+	trimmed := TrimBody(raw[:BodyLimit], int64(len(raw)))
+	if trimmed != body.Request || !utf8.ValidString(trimmed) {
+		t.Fatalf("TrimBody 结果不一致：len=%d valid=%v", len(trimmed), utf8.ValidString(trimmed))
+	}
+}
+
 // TestUsageMatchesRecords 验证跨日与跨小时的报告由日、小时汇总与原始记录拼成后与逐条累加一致，分位数误差在 1% 内
 func TestUsageMatchesRecords(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "requests.db")
@@ -324,7 +382,7 @@ func TestLogsQuery(t *testing.T) {
 	if err != nil || len(second) != 2 || next != 0 {
 		t.Fatalf("second=%+v next=%d err=%v", second, next, err)
 	}
-	if err := store.ClearLogs(ctx); err != nil {
+	if err := store.ClearLogs(ctx, now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if items, _, _ := store.Logs(ctx, LogQuery{From: window.From, To: window.To, Limit: 10}); len(items) != 0 {

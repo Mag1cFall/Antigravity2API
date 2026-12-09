@@ -1,10 +1,11 @@
-import { Code, KeyRound, Link2, Sparkles } from 'lucide-react'
+import { Code, KeyRound, Link2, Play, Sparkles } from 'lucide-react'
 
 import { Card, CardBody, CardHeader } from '@/components/ui/card'
 import { PageHeader } from '@/components/ui/page'
 import { AddKeyButton, ApiKeyList, useApiKeys } from '@/features/connect/ApiKeys'
 import { CapabilityList } from '@/features/connect/CapabilityList'
 import { ClientConfigs } from '@/features/connect/ClientConfigs'
+import { ConnectionTest } from '@/features/connect/ConnectionTest'
 import { EndpointList } from '@/features/connect/EndpointList'
 import { codeText, useMessages } from '@/lib/i18n'
 
@@ -46,6 +47,16 @@ export function ConnectPage() {
         </Card>
         <KeysCard />
       </div>
+      <Card>
+        <CardHeader
+          icon={<Play size={16} aria-hidden />}
+          title={m.testTitle}
+          description={m.testDescription}
+        />
+        <CardBody>
+          <ConnectionTest />
+        </CardBody>
+      </Card>
       <Card>
         <CardHeader
           icon={<Sparkles size={16} aria-hidden />}

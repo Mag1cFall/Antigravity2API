@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"math/big"
@@ -21,8 +22,6 @@ import (
 )
 
 const (
-	// sessionID 为官方客户端 request.sessionId 的固定值，即 FNV-1a 64 位初值的有符号表示
-	sessionID = "-3750763034362895579"
 	// requestTypeAgent 为 Agent 对话请求的 requestType
 	requestTypeAgent = "agent"
 	// envelopeUserAgent 为信封中的 userAgent
@@ -31,7 +30,19 @@ const (
 	wireRoleUser = "user"
 	// wireRoleModel 为上游 contents 的模型角色
 	wireRoleModel = "model"
+	// trajectorySourceCascade 为官方桌面端会话的 labels.trajectory_source 取值
+	trajectorySourceCascade = "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT"
 )
+
+// hashSessionID 返回官方 ccpa.HashSessionID 的有符号 64 位 FNV-1a 十进制串，空输入返回空串
+func hashSessionID(id string) string {
+	if id == "" {
+		return ""
+	}
+	h := fnv.New64a()
+	h.Write([]byte(id))
+	return strconv.FormatInt(int64(h.Sum64()), 10)
+}
 
 // Conversation 标识一条会话在上游的 cascade、trajectory、已完成的模型轮数、历史步骤数与上一次执行
 type Conversation struct {
@@ -48,6 +59,9 @@ var ErrIncompleteStream = errors.New("upstream stream ended without finishReason
 
 // filterBlockedText 为上游过滤提示的开头，该提示以不带 role 的 candidate 正文代替回答
 const filterBlockedText = "This request was blocked by Gemini's filters."
+
+// promptBlockedText 为上游按输入本身拒绝时的提示开头，该提示以不带 role 的 candidate 正文代替回答
+const promptBlockedText = "The prompt could not be submitted."
 
 // restrictedText 为上游对受限账户的通知开头，该通知以不带 role 的 candidate 正文代替回答
 const restrictedText = "Request is blocked due to the account restrictions"
@@ -80,7 +94,7 @@ func (e *ContentPolicyError) Error() string {
 	return "上游因内容策略结束生成: " + e.Reason
 }
 
-// AbnormalFinishError 表示上游以格式错误的函数调用、意外的工具调用或格式错误的回复结束、重新生成或续写用完仍如此且这次生成没有函数调用，Usage 为上游最后给出的用量
+// AbnormalFinishError 表示上游以格式错误的函数调用、意外的工具调用、格式错误的回复或没有内容的 STOP 结束、重新生成用完仍如此且这次生成没有函数调用，Usage 为上游最后给出的用量
 type AbnormalFinishError struct {
 	Reason  string
 	Message string
@@ -208,7 +222,7 @@ type WireRequest struct {
 	SafetySettings    []SafetySetting      `json:"safetySettings,omitempty"`
 	Labels            map[string]string    `json:"labels,omitempty"`
 	GenerationConfig  WireGenerationConfig `json:"generationConfig"`
-	SessionID         string               `json:"sessionId"`
+	SessionID         string               `json:"sessionId,omitempty"`
 	ContinuationToken string               `json:"continuationToken,omitempty"`
 }
 
@@ -273,7 +287,7 @@ type WireFunctionDeclaration struct {
 	Parameters         json.RawMessage `json:"parameters,omitempty"`
 	Response           json.RawMessage `json:"response,omitempty"`
 	ResponseJSONSchema json.RawMessage `json:"responseJsonSchema,omitempty"`
-	Behavior           string          `json:"behavior,omitempty"`
+	Behavior           any             `json:"behavior,omitempty"`
 }
 
 // WireThinkingConfig 表示思考档位，按目录取 thinkingLevel 或 thinkingBudget；thinkingLevel 为枚举名，没有枚举名的目录值以数字发出
@@ -293,11 +307,291 @@ type WireGenerationConfig struct {
 	Seed             *int64             `json:"seed,omitempty"`
 	PresencePenalty  *float64           `json:"presencePenalty,omitempty"`
 	FrequencyPenalty *float64           `json:"frequencyPenalty,omitempty"`
-	MediaResolution  string             `json:"mediaResolution,omitempty"`
+	MediaResolution  any                `json:"mediaResolution,omitempty"`
 }
 
-// thinkingLevels 为目录 thinkingLevel 中有枚举名的取值，其余取值（如 XHigh 档的 100）按官方客户端以数字发出
-var thinkingLevels = map[int]string{1: "LOW", 2: "MEDIUM", 3: "HIGH"}
+// thinkingLevels 为目录 thinkingLevel 中有枚举名的取值（1 至 4 按官方以名称发出，超过 4 如 XHigh 的 100 触发整包数字枚举）
+var thinkingLevels = map[int]string{1: "LOW", 2: "MEDIUM", 3: "HIGH", 4: "MINIMAL"}
+
+var (
+	// schemaTypeEnums 为 aiplatform.master.Type 枚举名到数字的映射
+	schemaTypeEnums = map[string]int{"TYPE_UNSPECIFIED": 0, "STRING": 1, "NUMBER": 2, "INTEGER": 3, "BOOLEAN": 4, "ARRAY": 5, "OBJECT": 6, "NULL": 7}
+	// behaviorEnums 为 aiplatform.master.FunctionDeclaration.Behavior 枚举名到数字的映射
+	behaviorEnums = map[string]int{"UNSPECIFIED": 0, "BLOCKING": 1, "NON_BLOCKING": 2}
+	// mediaResolutionEnums 为 aiplatform.master.GenerationConfig.MediaResolution 枚举名到数字的映射
+	mediaResolutionEnums = map[string]int{"MEDIA_RESOLUTION_UNSPECIFIED": 0, "MEDIA_RESOLUTION_LOW": 1, "MEDIA_RESOLUTION_MEDIUM": 2, "MEDIA_RESOLUTION_HIGH": 3}
+	// harmCategoryEnums 为 aiplatform.master.HarmCategory 枚举名到数字的映射
+	harmCategoryEnums = map[string]int{
+		"HARM_CATEGORY_UNSPECIFIED": 0, "HARM_CATEGORY_HATE_SPEECH": 1, "HARM_CATEGORY_DANGEROUS_CONTENT": 2,
+		"HARM_CATEGORY_HARASSMENT": 3, "HARM_CATEGORY_SEXUALLY_EXPLICIT": 4, "HARM_CATEGORY_CIVIC_INTEGRITY": 5,
+		"HARM_CATEGORY_IMAGE_HATE": 6, "HARM_CATEGORY_IMAGE_DANGEROUS_CONTENT": 7, "HARM_CATEGORY_IMAGE_HARASSMENT": 8,
+		"HARM_CATEGORY_IMAGE_SEXUALLY_EXPLICIT": 9, "HARM_CATEGORY_JAILBREAK": 10,
+	}
+	// harmThresholdEnums 为 aiplatform.master.SafetySetting.HarmBlockThreshold 枚举名到数字的映射
+	harmThresholdEnums = map[string]int{
+		"HARM_BLOCK_THRESHOLD_UNSPECIFIED": 0, "BLOCK_LOW_AND_ABOVE": 1, "BLOCK_MEDIUM_AND_ABOVE": 2,
+		"BLOCK_ONLY_HIGH": 3, "BLOCK_NONE": 4, "OFF": 5,
+	}
+	// creditTypeEnums 为 v1internal.Credits.CreditType 枚举名到数字的映射
+	creditTypeEnums = map[string]int{"CREDIT_TYPE_UNSPECIFIED": 0, "GOOGLE_ONE_AI": 1}
+)
+
+// useEnumNumbers 判断信封是否按官方 ccpahttp.MarshalRequest 在 ThinkingLevel > 4 时启用数字枚举编码
+func useEnumNumbers(envelope Envelope) bool {
+	level, ok := envelope.Request.GenerationConfig.ThinkingConfig.ThinkingLevel.(int)
+	return ok && level > 4
+}
+
+// schemaWithEnumNumbers 把 protojson Schema 节点自己的 type 枚举字符串替换为对应整数，保留 example、default、const 等数据原样与键序
+func schemaWithEnumNumbers(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var out bytes.Buffer
+	writeVal := func(v any) {
+		b, _ := marshal(v)
+		out.Write(b)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+
+	var copyValue func(tok json.Token) error
+	copyValue = func(tok json.Token) error {
+		switch v := tok.(type) {
+		case json.Delim:
+			switch v {
+			case '{':
+				out.WriteByte('{')
+				first := true
+				for dec.More() {
+					if !first {
+						out.WriteByte(',')
+					}
+					first = false
+					keyTok, err := dec.Token()
+					if err != nil {
+						return err
+					}
+					writeVal(keyTok)
+					out.WriteByte(':')
+					valTok, err := dec.Token()
+					if err != nil {
+						return err
+					}
+					if err := copyValue(valTok); err != nil {
+						return err
+					}
+				}
+				if _, err := dec.Token(); err != nil {
+					return err
+				}
+				out.WriteByte('}')
+			case '[':
+				out.WriteByte('[')
+				first := true
+				for dec.More() {
+					if !first {
+						out.WriteByte(',')
+					}
+					first = false
+					elemTok, err := dec.Token()
+					if err != nil {
+						return err
+					}
+					if err := copyValue(elemTok); err != nil {
+						return err
+					}
+				}
+				if _, err := dec.Token(); err != nil {
+					return err
+				}
+				out.WriteByte(']')
+			}
+		default:
+			writeVal(v)
+		}
+		return nil
+	}
+
+	var walkSchema func(tok json.Token) error
+	walkSchemaMap := func(tok json.Token) error {
+		if tok != json.Delim('{') {
+			return copyValue(tok)
+		}
+		out.WriteByte('{')
+		first := true
+		for dec.More() {
+			if !first {
+				out.WriteByte(',')
+			}
+			first = false
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			writeVal(keyTok)
+			out.WriteByte(':')
+			valTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if err := walkSchema(valTok); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+		out.WriteByte('}')
+		return nil
+	}
+	walkSchemaArray := func(tok json.Token) error {
+		if tok != json.Delim('[') {
+			return copyValue(tok)
+		}
+		out.WriteByte('[')
+		first := true
+		for dec.More() {
+			if !first {
+				out.WriteByte(',')
+			}
+			first = false
+			elemTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if err := walkSchema(elemTok); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+		out.WriteByte(']')
+		return nil
+	}
+	walkSchema = func(tok json.Token) error {
+		if tok != json.Delim('{') {
+			return copyValue(tok)
+		}
+		out.WriteByte('{')
+		first := true
+		for dec.More() {
+			if !first {
+				out.WriteByte(',')
+			}
+			first = false
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key := keyTok.(string)
+			writeVal(key)
+			out.WriteByte(':')
+			valTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			switch key {
+			case "type":
+				if s, ok := valTok.(string); ok {
+					if num, known := schemaTypeEnums[strings.ToUpper(s)]; known {
+						out.WriteString(strconv.Itoa(num))
+						continue
+					}
+				}
+				if err := copyValue(valTok); err != nil {
+					return err
+				}
+			case "items":
+				if valTok == json.Delim('[') {
+					if err := walkSchemaArray(valTok); err != nil {
+						return err
+					}
+				} else if err := walkSchema(valTok); err != nil {
+					return err
+				}
+			case "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames":
+				if err := walkSchema(valTok); err != nil {
+					return err
+				}
+			case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas":
+				if err := walkSchemaMap(valTok); err != nil {
+					return err
+				}
+			case "anyOf", "oneOf", "allOf", "prefixItems":
+				if err := walkSchemaArray(valTok); err != nil {
+					return err
+				}
+			default:
+				if err := copyValue(valTok); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+		out.WriteByte('}')
+		return nil
+	}
+
+	tok, err := dec.Token()
+	if err != nil || walkSchema(tok) != nil {
+		return raw
+	}
+	return out.Bytes()
+}
+
+// marshalEnvelopeWithEnumNumbers 复用信封与 WireRequest 结构，只把枚举字段转换为 protojson UseEnumNumbers: true 对应的数字后序列化
+func marshalEnvelopeWithEnumNumbers(envelope Envelope) ([]byte, error) {
+	if len(envelope.Request.Tools) > 0 {
+		tools := slices.Clone(envelope.Request.Tools)
+		for i, tool := range tools {
+			if len(tool.FunctionDeclarations) == 0 {
+				continue
+			}
+			decls := slices.Clone(tool.FunctionDeclarations)
+			for j, fn := range decls {
+				if name, ok := fn.Behavior.(string); ok {
+					if num, known := behaviorEnums[name]; known {
+						fn.Behavior = num
+					}
+				}
+				fn.Parameters = schemaWithEnumNumbers(fn.Parameters)
+				fn.Response = schemaWithEnumNumbers(fn.Response)
+				decls[j] = fn
+			}
+			tools[i].FunctionDeclarations = decls
+		}
+		envelope.Request.Tools = tools
+	}
+	if len(envelope.Request.SafetySettings) > 0 {
+		safety := slices.Clone(envelope.Request.SafetySettings)
+		for i := range safety {
+			safety[i].numeric = true
+		}
+		envelope.Request.SafetySettings = safety
+	}
+	if name, ok := envelope.Request.GenerationConfig.MediaResolution.(string); ok {
+		if num, known := mediaResolutionEnums[name]; known {
+			envelope.Request.GenerationConfig.MediaResolution = num
+		}
+	}
+	var credits []any
+	for _, credit := range envelope.EnabledCreditTypes {
+		if num, ok := creditTypeEnums[credit]; ok {
+			credits = append(credits, num)
+		} else {
+			credits = append(credits, credit)
+		}
+	}
+	type numericEnvelope struct {
+		Envelope
+		EnabledCreditTypes []any `json:"enabledCreditTypes,omitempty"`
+	}
+	return marshal(numericEnvelope{Envelope: envelope, EnabledCreditTypes: credits})
+}
 
 // BuildEnvelope 按官方客户端格式组装一次 Agent 生成请求信封
 // 参数筛选、工具声明改写与函数结果配对见 docs/protocol.md“信封”与“工具声明”
@@ -309,7 +603,7 @@ func BuildEnvelope(project string, model CatalogModel, conversation Conversation
 	request := WireRequest{
 		Contents:  wired,
 		Labels:    labels(model, conversation),
-		SessionID: sessionID,
+		SessionID: hashSessionID(conversation.CascadeID),
 		GenerationConfig: WireGenerationConfig{
 			MaxOutputTokens: model.MaxOutputTokens,
 			ThinkingConfig:  WireThinkingConfig{IncludeThoughts: true},
@@ -340,10 +634,14 @@ func BuildEnvelope(project string, model CatalogModel, conversation Conversation
 				description += schemaArgumentsNote + string(function.Schema)
 			}
 		}
-		request.Tools = append(request.Tools, WireTool{FunctionDeclarations: []WireFunctionDeclaration{{
+		decl := WireFunctionDeclaration{
 			Name: function.Name, Description: description, Parameters: parameters,
-			Response: function.Response, ResponseJSONSchema: function.ResponseJSONSchema, Behavior: function.Behavior,
-		}}})
+			Response: function.Response, ResponseJSONSchema: function.ResponseJSONSchema,
+		}
+		if function.Behavior != "" {
+			decl.Behavior = function.Behavior
+		}
+		request.Tools = append(request.Tools, WireTool{FunctionDeclarations: []WireFunctionDeclaration{decl}})
 	}
 	generation := &request.GenerationConfig
 	switch model.ModelProvider {
@@ -352,7 +650,9 @@ func BuildEnvelope(project string, model CatalogModel, conversation Conversation
 			request.Tools = append(request.Tools, WireTool{GoogleSearch: tools.GoogleSearch})
 		}
 		generation.Temperature, generation.TopP, generation.TopK, generation.Seed = config.Temperature, config.TopP, config.TopK, config.Seed
-		generation.MediaResolution = config.MediaResolution
+		if config.MediaResolution != "" {
+			generation.MediaResolution = config.MediaResolution
+		}
 		request.SafetySettings = config.SafetySettings
 	case ProviderOpenAI:
 		generation.Temperature, generation.TopP, generation.TopK, generation.Seed = config.Temperature, config.TopP, config.TopK, config.Seed
@@ -381,6 +681,7 @@ func labels(model CatalogModel, conversation Conversation) map[string]string {
 		"used_claude":              strconv.FormatBool(claude),
 		"used_claude_conservative": strconv.FormatBool(claude),
 		"used_non_gemini_model":    strconv.FormatBool(model.ModelProvider != ProviderGoogle),
+		"trajectory_source":        trajectorySourceCascade,
 	}
 	if conversation.LastExecutionID != "" {
 		values["last_execution_id"] = conversation.LastExecutionID
@@ -418,7 +719,7 @@ func wireContents(contents []Content, model CatalogModel) ([]WireContent, error)
 			wired = appendContent(wired, wireRoleModel, modelParts(content.Parts, claude, google))
 			continue
 		}
-		var results, rest, ordered []WirePart
+		var results, rest []WirePart
 		for _, part := range content.Parts {
 			item := wirePart(part, google)
 			if part.FunctionResult != nil {
@@ -426,13 +727,12 @@ func wireContents(contents []Content, model CatalogModel) ([]WireContent, error)
 			} else {
 				rest = append(rest, item)
 			}
-			ordered = append(ordered, item)
 		}
 		switch {
 		case len(results) == 0:
-			wired = appendContent(wired, wireRoleUser, ordered)
+			wired = appendContent(wired, wireRoleUser, rest)
 		case claude:
-			wired = appendResults(wired, wireRoleUser, ordered)
+			wired = appendResults(wired, wireRoleUser, append(results, rest...))
 		default:
 			wired = appendContent(appendResults(wired, wireRoleModel, results), wireRoleUser, rest)
 		}
@@ -743,22 +1043,7 @@ func (d Device) hubJSON(value any) ([]byte, error) {
 	if err != nil || !d.spaced() {
 		return data, err
 	}
-	out := make([]byte, 0, len(data)+len(data)/16)
-	quoted, escaped := false, false
-	for _, b := range data {
-		out = append(out, b)
-		switch {
-		case escaped:
-			escaped = false
-		case quoted && b == '\\':
-			escaped = true
-		case b == '"':
-			quoted = !quoted
-		case !quoted && b == ',':
-			out = append(out, ' ')
-		}
-	}
-	return out, nil
+	return spaceJSON(data), nil
 }
 
 // streamChunk 表示上游 SSE 的一个 data 事件
@@ -794,19 +1079,49 @@ type streamChunk struct {
 	} `json:"error"`
 }
 
-// Exchange 表示一次 streamGenerateContent 的地址、请求正文与响应正文，流式响应的正文在事件通道关闭时完整
+// ExchangeBodyLimit 是交换记录保留请求与流式响应正文的最大字节数，与账本上限一致
+const ExchangeBodyLimit = 64 << 10
+
+// Exchange 表示一次 streamGenerateContent 的地址、截断后的请求与响应正文以及原始字节数
 type Exchange struct {
-	URL      string
-	Request  []byte
-	Response []byte
+	URL          string
+	Request      []byte
+	Response     []byte
+	RequestSize  int64
+	ResponseSize int64
 }
 
-// StreamGenerateContent 发送信封并把 SSE 响应解码为规范事件，同时返回请求与响应正文
+// limitedBuffer 记录写入的总字节数并只保留前 limit 字节
+type limitedBuffer struct {
+	data  []byte
+	limit int
+	size  int64
+}
+
+// Write 记录写入长度并仅在未满时复制到缓冲
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.size += int64(len(p))
+	if rem := b.limit - len(b.data); rem > 0 {
+		b.data = append(b.data, p[:min(len(p), rem)]...)
+	}
+	return len(p), nil
+}
+
+// prefixCopy 返回 data 前 limit 字节的独立副本，超出时释放原始底层数组
+func prefixCopy(data []byte, limit int) []byte {
+	if len(data) <= limit {
+		return data
+	}
+	return bytes.Clone(data[:limit])
+}
+
+// StreamGenerateContent 发送信封并把 SSE 响应解码为规范事件，同时返回截断到 ExchangeBodyLimit 的请求与响应正文
 // Tab 补全信封以编辑器版 User-Agent 发出；遇 CONTINUATION 或中断续接令牌时自动续接，规则见 docs/protocol.md“长解码续接”
 func (c *Client) StreamGenerateContent(ctx context.Context, envelope Envelope) (<-chan Event, *Exchange, error) {
 	exchange := &Exchange{URL: c.base + "/v1internal:streamGenerateContent?alt=sse"}
 	response, payload, err := c.streamHop(ctx, envelope, exchange)
-	exchange.Request = payload
+	exchange.Request = prefixCopy(payload, ExchangeBodyLimit)
+	exchange.RequestSize = int64(len(payload))
 	if err != nil {
 		return nil, exchange, err
 	}
@@ -814,27 +1129,43 @@ func (c *Client) StreamGenerateContent(ctx context.Context, envelope Envelope) (
 	go func() {
 		defer close(events)
 		var before Usage
-		resumes := 0
+		var lastModel, lastTrace, lastResponse string
+		legs, resumes := 1, 0
+		body := &limitedBuffer{limit: ExchangeBodyLimit}
 		for {
 			hop := make(chan Event)
-			var body bytes.Buffer
 			go func() {
 				defer close(hop)
 				defer response.Body.Close()
-				DecodeStream(io.TeeReader(response.Body, &body), hop)
+				DecodeStream(io.TeeReader(response.Body, body), hop)
 			}()
 			var token string
-			var resumed bool
+			var resumed, budgetExhausted bool
+			var resumeDelay time.Duration
 			var last Usage
 			var usage *Event
 			for event := range hop {
+				lastModel = cmp.Or(event.ProviderModel, lastModel)
+				lastTrace = cmp.Or(event.TraceID, lastTrace)
+				lastResponse = cmp.Or(event.ResponseID, lastResponse)
 				if event.Kind == EventFinish && event.FinishReason == "CONTINUATION" && event.ContinuationToken != "" {
+					if legs >= maxContinuationLegs {
+						budgetExhausted = true
+						continue
+					}
 					token, usage = event.ContinuationToken, nil
 					continue
 				}
-				if event.Kind == EventError && event.ContinuationToken != "" && resumes < midStreamResumes && ctx.Err() == nil {
-					token, resumed, usage = event.ContinuationToken, true, nil
-					continue
+				if event.Kind == EventError && event.ContinuationToken != "" && ctx.Err() == nil {
+					retryable, exhausted, delay := continuationRetryDecision(event.Err, time.Now())
+					if exhausted {
+						budgetExhausted = true
+						continue
+					}
+					if retryable && resumes < midStreamResumes {
+						token, resumed, resumeDelay, usage = event.ContinuationToken, true, delay, nil
+						continue
+					}
 				}
 				if event.Usage != nil {
 					last = *event.Usage
@@ -853,19 +1184,49 @@ func (c *Client) StreamGenerateContent(ctx context.Context, envelope Envelope) (
 			if usage != nil {
 				events <- *usage
 			}
-			exchange.Response = append(exchange.Response, body.Bytes()...)
+			exchange.Response = body.data
+			exchange.ResponseSize = body.size
+			if budgetExhausted {
+				events <- Event{Kind: EventFinish, FinishReason: "MAX_TOKENS", ProviderModel: lastModel, TraceID: lastTrace, ResponseID: lastResponse}
+				return
+			}
 			if token == "" {
 				return
 			}
+			before = *addUsage(before, last)
+			envelope.Request.ContinuationToken, envelope.payload = token, nil
 			if resumed {
 				resumes++
+				if err := continuationSleep(ctx, midStreamBackoff(resumes, resumeDelay)); err != nil {
+					events <- Event{Kind: EventError, Err: err, TraceID: lastTrace, ResponseID: lastResponse}
+					return
+				}
 			} else {
 				resumes = 0
 			}
-			before = *addUsage(before, last)
-			envelope.Request.ContinuationToken, envelope.payload = token, nil
-			if response, _, err = c.streamHop(ctx, envelope, exchange); err != nil {
-				events <- Event{Kind: EventError, Err: err}
+			for {
+				response, _, err = c.streamHop(ctx, envelope, exchange)
+				if err == nil {
+					if !resumed {
+						legs++
+					}
+					break
+				}
+				retryable, exhausted, delay := continuationRetryDecision(err, time.Now())
+				if exhausted {
+					events <- Event{Kind: EventFinish, FinishReason: "MAX_TOKENS", ProviderModel: lastModel, TraceID: lastTrace, ResponseID: lastResponse}
+					return
+				}
+				if retryable && resumes < midStreamResumes && ctx.Err() == nil {
+					resumes++
+					resumed = true
+					if sleepErr := continuationSleep(ctx, midStreamBackoff(resumes, delay)); sleepErr != nil {
+						events <- Event{Kind: EventError, Err: sleepErr, TraceID: lastTrace, ResponseID: lastResponse}
+						return
+					}
+					continue
+				}
+				events <- Event{Kind: EventError, Err: err, TraceID: lastTrace, ResponseID: lastResponse}
 				return
 			}
 		}
@@ -873,8 +1234,87 @@ func (c *Client) StreamGenerateContent(ctx context.Context, envelope Envelope) (
 	return events, exchange, nil
 }
 
-// midStreamResumes 是同一跳中断后以续接令牌重拨的次数上限
-const midStreamResumes = 3
+const (
+	// maxContinuationLegs 是单次生成允许的长解码续接总跳数上限，同官方 2.39.0 continuation.Orchestrator
+	maxContinuationLegs = 32
+	// midStreamResumes 是同一跳中断或续接拨号失败后以续接令牌重拨的次数上限
+	midStreamResumes = 3
+	// midStreamRetryBase 是流中续接重拨退避的基准时长
+	midStreamRetryBase = 100 * time.Millisecond
+	// midStreamRetryCap 是流中续接重拨退避的上限时长
+	midStreamRetryCap = 5 * time.Second
+	// maxContinuationRetryDelay 是续接重拨可接受的上游 retryDelay 上限，超过后不再续接
+	maxContinuationRetryDelay = 60 * time.Second
+)
+
+// continuationSleep 等待 d 或在 ctx 取消时提前返回，供单测替换定时器
+var continuationSleep = func(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// midStreamBackoff 返回第 attempt 次流中重拨的等待时长：100ms 指数退避至 5s 的等半抖动（落入 [100ms, 5s]），并不低于上游给出的 retryDelay
+func midStreamBackoff(attempt int, retryDelay time.Duration) time.Duration {
+	shift := min(max(attempt-1, 0), 6)
+	capDelay := min(midStreamRetryBase<<shift, midStreamRetryCap)
+	wait := max(midStreamRetryBase, capDelay/2+rand.N(capDelay/2+1))
+	if retryDelay > wait {
+		return retryDelay
+	}
+	return wait
+}
+
+// continuationRetryDecision 判断续接阶段遇错是否应以同一令牌重试、是否属于续接预算耗尽，以及上游给出的等待时长
+func continuationRetryDecision(err error, now time.Time) (retryable, budgetExhausted bool, retryDelay time.Duration) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false, false, 0
+	}
+	upstream, ok := errors.AsType[*UpstreamError](err)
+	if !ok {
+		return true, false, 0
+	}
+	statusText, message := upstream.Message()
+	lower := strings.ToLower(message)
+	if (upstream.Status == http.StatusBadRequest || statusText == "INVALID_ARGUMENT" || statusText == "OUT_OF_RANGE") &&
+		strings.Contains(lower, "continuation") && (strings.Contains(lower, "budget") || strings.Contains(lower, "exhausted") || strings.Contains(lower, "limit") || strings.Contains(lower, "maximum")) {
+		return false, true, 0
+	}
+	if at := upstream.RetryAt(now); at.After(now) {
+		retryDelay = at.Sub(now)
+	}
+	if retryDelay > maxContinuationRetryDelay {
+		return false, false, retryDelay
+	}
+	switch upstream.Status {
+	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true, false, retryDelay
+	case http.StatusTooManyRequests:
+		switch upstream.Reason() {
+		case "QUOTA_EXHAUSTED", "INSUFFICIENT_G1_CREDITS_BALANCE", "PREPAID_BALANCE_EXHAUSTED", "OVERAGE_NOT_ENABLED":
+			return false, false, retryDelay
+		}
+		if upstream.ContentRejected() {
+			return false, false, retryDelay
+		}
+		return true, false, retryDelay
+	case http.StatusBadRequest:
+		if strings.Contains(lower, "incomplete envelope: unexpected eof") {
+			return true, false, retryDelay
+		}
+		return false, false, retryDelay
+	default:
+		return false, false, retryDelay
+	}
+}
 
 // addUsage 返回此前各跳的合计 a 与这一跳的用量 b 逐项相加的结果，PromptTokens 为第一跳的输入
 func addUsage(a, b Usage) *Usage {
@@ -895,10 +1335,20 @@ func (c *Client) Encode(envelope *Envelope) (int, error) {
 	return len(payload), err
 }
 
-// encode 按发出时的编码返回信封的请求正文：Tab 补全为紧凑 JSON，其余按 hubJSON
+// encode 按发出时的编码返回信封的请求正文：Tab 补全为紧凑 JSON，其余按 hubJSON；ThinkingLevel > 4 时全包启用数字枚举（官方 2.39.0 ccpahttp.MarshalRequest）
 func (c *Client) encode(envelope Envelope) ([]byte, error) {
 	if envelope.RequestType == requestTypeTab {
 		return marshal(envelope)
+	}
+	if useEnumNumbers(envelope) {
+		raw, err := marshalEnvelopeWithEnumNumbers(envelope)
+		if err != nil {
+			return nil, err
+		}
+		if !c.device.SpacedJSON() {
+			return raw, nil
+		}
+		return spaceJSON(raw), nil
 	}
 	return c.device.hubJSON(envelope)
 }
@@ -912,7 +1362,7 @@ func (c *Client) streamHop(ctx context.Context, envelope Envelope, exchange *Exc
 			return nil, nil, err
 		}
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, exchange.URL, io.NopCloser(bytes.NewReader(payload)))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, exchange.URL, bytes.NewReader(payload))
 	if err != nil {
 		return nil, payload, err
 	}
@@ -935,6 +1385,7 @@ func (c *Client) streamHop(ctx context.Context, envelope Envelope, exchange *Exc
 		defer response.Body.Close()
 		body, _ := io.ReadAll(response.Body)
 		exchange.Response = append(exchange.Response, body...)
+		exchange.ResponseSize = int64(len(exchange.Response))
 		return nil, payload, &UpstreamError{Status: response.StatusCode, Body: body, RetryAfter: response.Header.Get("Retry-After")}
 	}
 	return response, payload, nil
@@ -964,7 +1415,7 @@ func DecodeStream(reader io.Reader, events chan<- Event) {
 		}
 		finish.TraceID = cmp.Or(chunk.TraceID, finish.TraceID)
 		if chunk.Error != nil {
-			events <- Event{Kind: EventError, Err: &UpstreamError{Status: chunk.Error.Code, Body: bytes.Clone(line)}, TraceID: finish.TraceID, ResponseID: finish.ResponseID}
+			events <- Event{Kind: EventError, Err: &UpstreamError{Status: chunk.Error.Code, Body: bytes.Clone(line)}, TraceID: finish.TraceID, ResponseID: finish.ResponseID, ContinuationToken: checkpoint}
 			return
 		}
 		finish.ResponseID = cmp.Or(chunk.Response.ResponseID, finish.ResponseID)
@@ -995,6 +1446,15 @@ func DecodeStream(reader io.Reader, events chan<- Event) {
 			if parts := candidate.Content.Parts; candidate.Content.Role == "" && len(parts) == 1 && strings.HasPrefix(parts[0].Text, filterBlockedText) {
 				filtered = true
 				finish.FinishReason, finish.FinishMessage = "OTHER", parts[0].Text
+				continue
+			}
+			if parts := candidate.Content.Parts; candidate.Content.Role == "" && len(parts) == 1 && strings.HasPrefix(parts[0].Text, promptBlockedText) {
+				prompted = true
+				reason := candidate.FinishReason
+				if !inputBlock(reason) {
+					reason = "PROHIBITED_CONTENT"
+				}
+				finish.FinishReason, finish.FinishMessage = reason, parts[0].Text
 				continue
 			}
 			for _, part := range candidate.Content.Parts {

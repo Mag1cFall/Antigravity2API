@@ -1,10 +1,15 @@
+import antigravityIcon from '@lobehub/icons-static-svg/icons/antigravity-color.svg?raw'
 import cherryStudioIcon from '@lobehub/icons-static-svg/icons/cherrystudio-color.svg?raw'
 import claudeCodeIcon from '@lobehub/icons-static-svg/icons/claudecode-color.svg?raw'
 import codexIcon from '@lobehub/icons-static-svg/icons/codex-color.svg?raw'
 import deepSeekIcon from '@lobehub/icons-static-svg/icons/deepseek-color.svg?raw'
+import lobeHubIcon from '@lobehub/icons-static-svg/icons/lobehub-color.svg?raw'
 import magpieIcon from '@lobehub/icons-static-svg/icons/magpie.svg?raw'
+import newApiIcon from '@lobehub/icons-static-svg/icons/newapi-color.svg?raw'
 import openClawIcon from '@lobehub/icons-static-svg/icons/openclaw-color.svg?raw'
 import openCodeIcon from '@lobehub/icons-static-svg/icons/opencode.svg?raw'
+import openWebuiIcon from '@lobehub/icons-static-svg/icons/openwebui.svg?raw'
+import sillyTavernIcon from '@lobehub/icons-static-svg/icons/sillytavern-color.svg?raw'
 
 import { curlExample } from '@/features/connect/capabilities'
 import type { Model } from '@/features/models/types'
@@ -34,10 +39,11 @@ export const protocolNames: Record<Protocol, string> = {
   gemini: 'Gemini API',
 }
 
-// ClientInput 是生成客户端配置所需的服务地址、API key、所选模型、Claude Code 三档模型、全部对话模型、终端、接入协议与界面文案
+// ClientInput 是生成客户端配置所需的服务地址、真实与展示用 API key、所选模型、Claude Code 四档模型、全部对话模型、终端、接入协议与界面文案
 export interface ClientInput {
   origin: string
   key: string
+  displayKey: string
   model: Model | undefined
   modelID: string
   tiers: { fable: string; opus: string; sonnet: string; haiku: string }
@@ -47,17 +53,19 @@ export interface ClientInput {
   m: ConnectText
 }
 
-// ClientField 是在客户端界面中填写的一个字段：客户端当前语言下的字段名与要填的值，choice 表示从选项中选择
+// ClientField 是在客户端界面中填写的一个字段：客户端当前语言下的字段名、展示值与可选复制值，choice 表示从选项中选择
 interface ClientField {
   label: string
   value: string
+  copy?: string
   choice?: boolean
 }
 
-// ClientBlock 是一段要写入文件或在终端运行的内容，file 为文件名，没有时按终端显示，wrap 时长行折行
+// ClientBlock 是一段要写入文件或在终端运行的内容，file 为文件名，没有时按终端显示，copy 存在时为复制内容，wrap 时长行折行
 interface ClientBlock {
   file?: string
   code: string
+  copy?: string
   wrap?: boolean
 }
 
@@ -77,7 +85,7 @@ export interface Client {
   id: string
   name: string
   icon: string
-  group: 'agent' | 'chat' | 'test'
+  group: 'agent' | 'chat' | 'gateway'
   protocols: [Protocol, ...Protocol[]]
   importsAll?: boolean
   summary: ConnectKey
@@ -149,6 +157,27 @@ const cherryTypes: Record<Protocol, { id: string; label: string }> = {
   gemini: { id: 'gemini', label: 'Gemini' },
 }
 
+// lobeProviders 是 LobeHub 各协议的服务商名称与 Docker 环境变量前缀
+const lobeProviders: Record<Protocol, { name: string; prefix: string }> = {
+  gemini: { name: 'Google', prefix: 'GOOGLE' },
+  chat: { name: 'OpenAI', prefix: 'OPENAI' },
+  responses: { name: 'OpenAI', prefix: 'OPENAI' },
+  anthropic: { name: 'Anthropic', prefix: 'ANTHROPIC' },
+}
+
+// newApiChannels 是 New API 各协议的渠道类型
+const newApiChannels: Record<Protocol, string> = {
+  gemini: 'Gemini',
+  chat: 'OpenAI',
+  responses: 'OpenAI',
+  anthropic: 'Anthropic',
+}
+
+// homeFile 按终端返回用户目录下的配置文件路径
+function homeFile(shell: Shell, relative: string): string {
+  return shell === 'windows' ? `%USERPROFILE%\\${relative.replaceAll('/', '\\')}` : `~/${relative}`
+}
+
 // protocolURL 是各协议的 API 地址：OpenAI 两种协议带 /v1，Gemini 带 /v1beta，Anthropic 为服务地址
 function protocolURL(input: ClientInput): string {
   return {
@@ -171,22 +200,56 @@ function cherryHost(input: ClientInput): string {
     : input.origin
 }
 
+// quoteEnv 按终端以单引号包裹环境变量值，避免密钥中的 $、反引号或双引号被终端展开
+function quoteEnv(shell: Shell, value: string): string {
+  return shell === 'windows'
+    ? `'${value.replaceAll("'", "''")}'`
+    : `'${value.replaceAll("'", "'\\''")}'`
+}
+
 // envBlock 按终端写出设置环境变量的命令，最后一行是随后运行的命令
 function envBlock(shell: Shell, variables: [string, string][], command: string): string {
   const lines = variables.map(([name, value]) =>
-    shell === 'windows' ? `$env:${name} = "${value}"` : `export ${name}="${value}"`,
+    shell === 'windows'
+      ? `$env:${name} = ${quoteEnv(shell, value)}`
+      : `export ${name}=${quoteEnv(shell, value)}`,
   )
   return [...lines, command].join('\n')
+}
+
+// secretBlock 生成展示用脱敏 key、复制用真实 key 的代码块，未脱敏时不重复生成
+function secretBlock(
+  input: ClientInput,
+  render: (key: string, masked: boolean) => string,
+  options?: { file?: string; wrap?: boolean },
+): ClientBlock {
+  const masked = input.displayKey !== input.key
+  return {
+    ...options,
+    code: render(input.displayKey, masked),
+    ...(masked ? { copy: render(input.key, false) } : {}),
+  }
+}
+
+// secretField 生成展示用脱敏 key、复制用真实 key 的字段
+function secretField(input: ClientInput, label: string): ClientField {
+  return input.displayKey !== input.key
+    ? { label, value: input.displayKey, copy: input.key }
+    : { label, value: input.key }
 }
 
 // envStep 是在终端设置环境变量后运行命令的一步
 function envStep(
   input: ClientInput,
   text: ConnectKey,
-  variables: [string, string][],
+  variables: (key: string) => [string, string][],
   command: string,
 ): ClientStep {
-  return { kind: 'code', text, blocks: [{ code: envBlock(input.shell, variables, command) }] }
+  return {
+    kind: 'code',
+    text,
+    blocks: [secretBlock(input, (key) => envBlock(input.shell, variables(key), command))],
+  }
 }
 
 // json 把配置写为两空格缩进的 JSON
@@ -214,15 +277,16 @@ function ccSwitch(app: string, params: Record<string, string>): ClientLink {
 }
 
 // magpieLink 返回 Magpie 的导入链接，模型由 Magpie 从本服务的 /v1/models 读取，各智能体按自己的协议使用对应的 base URL
-function magpieLink(input: ClientInput): string {
+function magpieLink(origin: string, key: string, masked = false): string {
   const query = new URLSearchParams({
     name: 'Antigravity2API',
-    chat: `${input.origin}/v1`,
-    responses: `${input.origin}/v1`,
-    anthropic: input.origin,
-    gemini: `${input.origin}/v1beta`,
-    key: input.key,
+    chat: `${origin}/v1`,
+    responses: `${origin}/v1`,
+    anthropic: origin,
+    gemini: `${origin}/v1beta`,
   })
+  if (masked) return `magpie://import?${query.toString()}&key=${key}`
+  query.set('key', key)
   return `magpie://import?${query.toString()}`
 }
 
@@ -232,10 +296,10 @@ function base64(text: string): string {
 }
 
 // claudeVariables 是 Claude Code 使用的环境变量：Anthropic 地址、key、主模型、fable、opus、sonnet、haiku 四档模型与主模型的上下文窗口
-function claudeVariables(input: ClientInput): [string, string][] {
+function claudeVariables(input: ClientInput, key: string): [string, string][] {
   return [
     ['ANTHROPIC_BASE_URL', input.origin],
-    ['ANTHROPIC_AUTH_TOKEN', input.key],
+    ['ANTHROPIC_AUTH_TOKEN', key],
     ['ANTHROPIC_MODEL', input.modelID],
     ['ANTHROPIC_DEFAULT_FABLE_MODEL', input.tiers.fable],
     ['ANTHROPIC_DEFAULT_OPUS_MODEL', input.tiers.opus],
@@ -243,6 +307,67 @@ function claudeVariables(input: ClientInput): [string, string][] {
     ['ANTHROPIC_DEFAULT_HAIKU_MODEL', input.tiers.haiku],
     ['CLAUDE_CODE_MAX_CONTEXT_TOKENS', String(limits(input.model).context)],
   ]
+}
+
+// openCodeConfig 是写入 OpenCode 配置文件的 provider 与默认模型
+function openCodeConfig(input: ClientInput, key: string) {
+  return {
+    $schema: 'https://opencode.ai/config.json',
+    provider: {
+      [providerID]: {
+        npm: openCodePackages[input.protocol],
+        name: 'Antigravity2API',
+        options: { baseURL: openCodeURL(input), apiKey: key },
+        models: Object.fromEntries(
+          input.models.map((model) => [
+            model.id,
+            {
+              name: model.name || model.id,
+              limit: { context: limits(model).context, output: limits(model).output },
+              reasoning: Boolean(model.capabilities?.thinking),
+              modalities: {
+                input: model.capabilities?.images ? ['text', 'image', 'pdf'] : ['text'],
+                output: ['text'],
+              },
+              ...(model.thinking_levels?.length
+                ? {
+                    variants: Object.fromEntries([
+                      ...openCodeLevels
+                        .filter((level) => !model.thinking_levels?.includes(level))
+                        .map((level) => [level, { disabled: true }] as const),
+                      ...model.thinking_levels.map(
+                        (level) => [level, openCodeVariants[input.protocol](level)] as const,
+                      ),
+                    ]),
+                  }
+                : {}),
+            },
+          ]),
+        ),
+      },
+    },
+    model: `${providerID}/${input.modelID}`,
+  }
+}
+
+// localClientIDs 是可以由服务直接写入本机配置文件的客户端
+export const localClientIDs = ['claude-code', 'codex', 'opencode']
+
+// localClientPayload 是写入本机客户端配置的请求体：Claude Code 与 OpenCode 为合并进配置文件的对象，Codex 为模型、上下文窗口、地址与 key
+export function localClientPayload(id: string, input: ClientInput): Record<string, unknown> {
+  if (id === 'claude-code') {
+    return { content: { env: Object.fromEntries(claudeVariables(input, input.key)) } }
+  }
+  if (id === 'opencode') {
+    const { provider, model } = openCodeConfig(input, input.key)
+    return { content: { provider, model } }
+  }
+  return {
+    model: input.modelID,
+    context_window: limits(input.model).context,
+    base_url: input.origin + '/v1',
+    key: input.key,
+  }
 }
 
 // claudeCode 是默认选中的 Claude Code
@@ -257,15 +382,18 @@ export const claudeCode: Client = {
   tiers: true,
   shell: true,
   steps: (input) => [
-    envStep(input, 'stepEnvRun', claudeVariables(input), 'claude'),
+    envStep(input, 'stepEnvRun', (key) => claudeVariables(input, key), 'claude'),
     {
       kind: 'code',
       text: 'stepSettingsFile',
       blocks: [
-        {
-          file: '~/.claude/settings.json',
-          code: json({ env: Object.fromEntries(claudeVariables(input)) }),
-        },
+        secretBlock(
+          input,
+          (key) => json({ env: Object.fromEntries(claudeVariables(input, key)) }),
+          {
+            file: homeFile(input.shell, '.claude/settings.json'),
+          },
+        ),
       ],
     },
   ],
@@ -300,7 +428,7 @@ export const clients: Client[] = [
         text: 'stepConfigFile',
         blocks: [
           {
-            file: '~/.codex/config.toml',
+            file: homeFile(input.shell, '.codex/config.toml'),
             code: [
               `model = "${input.modelID}"`,
               `model_provider = "${providerID}"`,
@@ -315,7 +443,7 @@ export const clients: Client[] = [
           },
         ],
       },
-      envStep(input, 'stepKeyRun', [[keyVariable, input.key]], 'codex'),
+      envStep(input, 'stepKeyRun', (key) => [[keyVariable, key]], 'codex'),
     ],
     links: (input) => [
       ccSwitch('codex', {
@@ -339,47 +467,9 @@ export const clients: Client[] = [
         kind: 'code',
         text: 'stepConfigFile',
         blocks: [
-          {
+          secretBlock(input, (key) => json(openCodeConfig(input, key)), {
             file: '~/.config/opencode/opencode.json',
-            code: json({
-              $schema: 'https://opencode.ai/config.json',
-              provider: {
-                [providerID]: {
-                  npm: openCodePackages[input.protocol],
-                  name: 'Antigravity2API',
-                  options: { baseURL: openCodeURL(input), apiKey: input.key },
-                  models: Object.fromEntries(
-                    input.models.map((model) => [
-                      model.id,
-                      {
-                        name: model.name || model.id,
-                        limit: { context: limits(model).context, output: limits(model).output },
-                        reasoning: Boolean(model.capabilities?.thinking),
-                        modalities: {
-                          input: model.capabilities?.images ? ['text', 'image', 'pdf'] : ['text'],
-                          output: ['text'],
-                        },
-                        ...(model.thinking_levels?.length
-                          ? {
-                              variants: Object.fromEntries([
-                                ...openCodeLevels
-                                  .filter((level) => !model.thinking_levels?.includes(level))
-                                  .map((level) => [level, { disabled: true }] as const),
-                                ...model.thinking_levels.map(
-                                  (level) =>
-                                    [level, openCodeVariants[input.protocol](level)] as const,
-                                ),
-                              ]),
-                            }
-                          : {}),
-                      },
-                    ]),
-                  ),
-                },
-              },
-              model: `${providerID}/${input.modelID}`,
-            }),
-          },
+          }),
         ],
       },
     ],
@@ -405,30 +495,32 @@ export const clients: Client[] = [
         kind: 'code',
         text: 'stepConfigFile',
         blocks: [
-          {
-            file: '~/.openclaw/openclaw.json',
-            code: json({
-              agents: { defaults: { model: { primary: `${providerID}/${input.modelID}` } } },
-              models: {
-                providers: {
-                  [providerID]: {
-                    baseUrl: protocolURL(input),
-                    apiKey: input.key,
-                    api: providerApis[input.protocol],
-                    models: [
-                      {
-                        id: input.modelID,
-                        name: input.model?.name ?? input.modelID,
-                        reasoning: true,
-                        contextWindow: limits(input.model).context,
-                        maxTokens: limits(input.model).output,
-                      },
-                    ],
+          secretBlock(
+            input,
+            (key) =>
+              json({
+                agents: { defaults: { model: { primary: `${providerID}/${input.modelID}` } } },
+                models: {
+                  providers: {
+                    [providerID]: {
+                      baseUrl: protocolURL(input),
+                      apiKey: key,
+                      api: providerApis[input.protocol],
+                      models: [
+                        {
+                          id: input.modelID,
+                          name: input.model?.name ?? input.modelID,
+                          reasoning: true,
+                          contextWindow: limits(input.model).context,
+                          maxTokens: limits(input.model).output,
+                        },
+                      ],
+                    },
                   },
                 },
-              },
-            }),
-          },
+              }),
+            { file: '~/.openclaw/openclaw.json' },
+          ),
         ],
       },
     ],
@@ -455,7 +547,13 @@ export const clients: Client[] = [
       {
         kind: 'code',
         text: 'stepMagpieImport',
-        blocks: [{ code: `magpie import '${magpieLink(input)}'`, wrap: true }],
+        blocks: [
+          secretBlock(
+            input,
+            (key, masked) => `magpie import -y "${magpieLink(input.origin, key, masked)}"`,
+            { wrap: true },
+          ),
+        ],
       },
       {
         kind: 'fields',
@@ -464,11 +562,12 @@ export const clients: Client[] = [
           { label: 'Name', value: 'Antigravity2API' },
           { label: 'OpenAI compatible base URL', value: `${input.origin}/v1` },
           { label: 'Anthropic compatible base URL', value: input.origin },
-          { label: 'API key', value: input.key },
+          { label: 'Gemini compatible base URL', value: `${input.origin}/v1beta` },
+          secretField(input, 'API key'),
         ],
       },
     ],
-    links: (input) => [{ label: 'importMagpie', href: magpieLink(input) }],
+    links: (input) => [{ label: 'importMagpie', href: magpieLink(input.origin, input.key) }],
   },
   {
     id: 'pi',
@@ -477,7 +576,7 @@ export const clients: Client[] = [
     group: 'agent',
     protocols: everyProtocol,
     summary: 'clientPi',
-    homepage: 'https://github.com/badlogic/pi-mono',
+    homepage: 'https://github.com/earendil-works/pi',
     shell: true,
     steps: (input) => [
       {
@@ -485,13 +584,13 @@ export const clients: Client[] = [
         text: 'stepConfigFile',
         blocks: [
           {
-            file: '~/.pi/agent/models.json',
+            file: homeFile(input.shell, '.pi/agent/models.json'),
             code: json({
               providers: {
                 [providerID]: {
                   baseUrl: protocolURL(input),
                   api: providerApis[input.protocol],
-                  apiKey: keyVariable,
+                  apiKey: `$${keyVariable}`,
                   models: [
                     {
                       id: input.modelID,
@@ -521,7 +620,7 @@ export const clients: Client[] = [
       envStep(
         input,
         'stepKeyRun',
-        [[keyVariable, input.key]],
+        (key) => [[keyVariable, key]],
         `pi --provider ${providerID} --model ${input.modelID}`,
       ),
     ],
@@ -549,7 +648,7 @@ export const clients: Client[] = [
         text: 'stepConfigFile',
         blocks: [
           {
-            file: '~/.omp/agent/models.yml',
+            file: homeFile(input.shell, '.omp/agent/models.yml'),
             code: [
               'providers:',
               `  ${providerID}:`,
@@ -577,7 +676,7 @@ export const clients: Client[] = [
         text: 'stepOmpSearch',
         blocks: [
           {
-            file: '~/.omp/agent/config.yml',
+            file: homeFile(input.shell, '.omp/agent/config.yml'),
             code: [
               'modelRoles:',
               `  web: ${providerID}${input.protocol === 'gemini' ? '' : '-gemini'}/${input.modelID}`,
@@ -588,7 +687,7 @@ export const clients: Client[] = [
       envStep(
         input,
         'stepKeyRun',
-        [[keyVariable, input.key]],
+        (key) => [[keyVariable, key]],
         `omp --provider ${providerID} --model ${input.modelID}`,
       ),
     ],
@@ -598,9 +697,9 @@ export const clients: Client[] = [
     name: 'dsh',
     icon: icon(deepSeekIcon),
     group: 'agent',
-    protocols: ['chat', 'responses', 'anthropic'],
+    protocols: everyProtocol,
     summary: 'clientDsh',
-    homepage: 'https://www.npmjs.com/package/@deepseek-ai/dsh',
+    homepage: 'https://github.com/deepseek-ai/dsh',
     shell: true,
     steps: (input) => [
       {
@@ -608,7 +707,7 @@ export const clients: Client[] = [
         text: 'stepPatchFile',
         blocks: [
           {
-            file: 'antigravity2api.patch.yml',
+            file: homeFile(input.shell, '.dsh/cordis.patch.yml'),
             code: [
               '- id: llm-pi-ai',
               '  config:',
@@ -628,12 +727,54 @@ export const clients: Client[] = [
           },
         ],
       },
+      envStep(input, 'stepKeyRun', (key) => [[keyVariable, key]], 'dsh web'),
+    ],
+    links: (input) => [
+      ccSwitch('dsh', {
+        endpoint: protocolURL(input),
+        apiKey: input.key,
+        apiFormat: ccFormats[input.protocol],
+        model: input.modelID,
+      }),
+    ],
+  },
+  {
+    id: 'agy',
+    name: 'Antigravity CLI',
+    icon: icon(antigravityIcon),
+    group: 'agent',
+    protocols: ['gemini'],
+    summary: 'clientAgy',
+    homepage: 'https://github.com/google-antigravity/antigravity-cli',
+    noModel: true,
+    shell: true,
+    steps: (input) => [
+      {
+        kind: 'code',
+        text: 'stepConfigFile',
+        blocks: [
+          {
+            file: homeFile(input.shell, '.gemini/antigravity-cli/settings.json'),
+            code: json({ modelProvider: 'gemini' }),
+          },
+        ],
+      },
       envStep(
         input,
-        'stepKeyRun',
-        [[keyVariable, input.key]],
-        'dsh --patch antigravity2api.patch.yml',
+        'stepEnvRun',
+        (key) => [
+          ['GEMINI_API_KEY', key],
+          ['GOOGLE_GEMINI_BASE_URL', input.origin],
+        ],
+        'agy',
       ),
+    ],
+    links: (input) => [
+      ccSwitch('agy', {
+        endpoint: input.origin,
+        apiKey: input.key,
+        apiFormat: 'gemini_native',
+      }),
     ],
   },
   {
@@ -643,7 +784,7 @@ export const clients: Client[] = [
     group: 'chat',
     protocols: ['chat', 'responses', 'gemini', 'anthropic'],
     summary: 'clientCherry',
-    homepage: 'https://www.cherry-ai.com',
+    homepage: 'https://cherryai.com',
     noModel: true,
     steps: (input) => [
       {
@@ -651,7 +792,7 @@ export const clients: Client[] = [
         text: 'stepCherry',
         fields: [
           { label: input.m.cherryType, value: cherryTypes[input.protocol].label, choice: true },
-          { label: input.m.cherryKey, value: input.key },
+          secretField(input, input.m.cherryKey),
           { label: input.m.cherryHost, value: cherryHost(input) },
         ],
       },
@@ -674,10 +815,167 @@ export const clients: Client[] = [
     ],
   },
   {
+    id: 'sillytavern',
+    name: 'SillyTavern',
+    icon: icon(sillyTavernIcon),
+    group: 'chat',
+    protocols: ['gemini', 'chat'],
+    summary: 'clientSillytavern',
+    homepage: 'https://github.com/SillyTavern/SillyTavern',
+    steps: (input) =>
+      input.protocol === 'gemini'
+        ? [
+            {
+              kind: 'fields',
+              text: 'stepSillytavernGemini',
+              fields: [
+                { label: 'API', value: input.m.stChat, choice: true },
+                { label: input.m.stSource, value: 'Google AI Studio', choice: true },
+                { label: input.m.stUrl, value: input.origin },
+                secretField(input, input.m.stPassword),
+              ],
+            },
+            {
+              kind: 'fields',
+              text: 'stepSillytavernModel',
+              fields: [{ label: input.m.stModel, value: input.modelID }],
+            },
+          ]
+        : [
+            {
+              kind: 'fields',
+              text: 'stepSillytavern',
+              fields: [
+                { label: 'API', value: input.m.stChat, choice: true },
+                { label: input.m.stSource, value: input.m.stCustom, choice: true },
+                { label: input.m.stCustomUrl, value: `${input.origin}/v1` },
+                secretField(input, input.m.stCustomKey),
+                { label: input.m.stCustomModel, value: input.modelID },
+              ],
+            },
+          ],
+  },
+  {
+    id: 'open-webui',
+    name: 'Open WebUI',
+    icon: icon(openWebuiIcon),
+    group: 'chat',
+    protocols: ['chat', 'responses'],
+    summary: 'clientOpenWebui',
+    homepage: 'https://github.com/open-webui/open-webui',
+    noModel: true,
+    steps: (input) => [
+      {
+        kind: 'fields',
+        text: 'stepOpenWebui',
+        fields: [
+          { label: 'URL', value: `${input.origin}/v1` },
+          secretField(input, input.m.webuiKey),
+          ...(input.protocol === 'responses'
+            ? [{ label: input.m.webuiApiType, value: input.m.webuiResponses, choice: true }]
+            : []),
+        ],
+      },
+      ...(input.protocol === 'chat'
+        ? [
+            {
+              kind: 'code' as const,
+              text: 'stepDockerEnv' as const,
+              blocks: [
+                secretBlock(
+                  input,
+                  (key) =>
+                    [`OPENAI_API_BASE_URL=${input.origin}/v1`, `OPENAI_API_KEY=${key}`].join('\n'),
+                  { file: 'Docker' },
+                ),
+              ],
+            },
+          ]
+        : []),
+    ],
+  },
+  {
+    id: 'lobechat',
+    name: 'LobeHub',
+    icon: icon(lobeHubIcon),
+    group: 'chat',
+    protocols: ['gemini', 'chat', 'responses', 'anthropic'],
+    summary: 'clientLobechat',
+    homepage: 'https://github.com/lobehub/lobehub',
+    noModel: true,
+    steps: (input) => {
+      const provider = lobeProviders[input.protocol]
+      const url =
+        input.protocol === 'chat' || input.protocol === 'responses'
+          ? `${input.origin}/v1`
+          : input.origin
+      return [
+        {
+          kind: 'fields',
+          text: 'stepLobechat',
+          fields: [
+            { label: input.m.lobeProvider, value: provider.name, choice: true },
+            secretField(input, input.m.lobeKey),
+            { label: input.m.lobeUrl, value: url },
+            ...(input.protocol === 'responses'
+              ? [{ label: input.m.lobeResponses, value: input.m.lobeOn, choice: true }]
+              : []),
+          ],
+        },
+        ...(input.protocol === 'responses'
+          ? []
+          : [
+              {
+                kind: 'code' as const,
+                text: 'stepDockerEnv' as const,
+                blocks: [
+                  secretBlock(
+                    input,
+                    (key) =>
+                      [
+                        `${provider.prefix}_API_KEY=${key}`,
+                        `${provider.prefix}_PROXY_URL=${url}`,
+                      ].join('\n'),
+                    { file: 'Docker' },
+                  ),
+                ],
+              },
+            ]),
+      ]
+    },
+  },
+  {
+    id: 'new-api',
+    name: 'New API',
+    icon: icon(newApiIcon),
+    group: 'gateway',
+    protocols: everyProtocol,
+    summary: 'clientNewApi',
+    homepage: 'https://github.com/QuantumNous/new-api',
+    noModel: true,
+    steps: (input) => {
+      const ids = input.models.map((model) => model.id)
+      const label =
+        ids.length > 0 ? `${input.m.newapiModels} (${String(ids.length)})` : input.m.newapiModels
+      return [
+        {
+          kind: 'fields',
+          text: 'stepNewApi',
+          fields: [
+            { label: input.m.newapiProvider, value: newApiChannels[input.protocol], choice: true },
+            { label: input.m.newapiUrl, value: input.origin },
+            secretField(input, input.m.newapiKey),
+            { label, value: ids.join(',') },
+          ],
+        },
+      ]
+    },
+  },
+  {
     id: 'curl',
     name: 'curl',
     icon: icon(terminalIcon),
-    group: 'test',
+    group: 'gateway',
     protocols: ['chat', 'anthropic', 'gemini'],
     importsAll: true,
     summary: 'clientCurl',
@@ -686,18 +984,15 @@ export const clients: Client[] = [
         kind: 'code',
         text: 'curlHint',
         blocks: [
-          {
+          secretBlock(input, (key) => curlExample('openai', input.origin, key, input.modelID), {
             file: 'OpenAI Chat Completions',
-            code: curlExample('openai', input.origin, input.key, input.modelID),
-          },
-          {
+          }),
+          secretBlock(input, (key) => curlExample('anthropic', input.origin, key, input.modelID), {
             file: 'Anthropic Messages',
-            code: curlExample('anthropic', input.origin, input.key, input.modelID),
-          },
-          {
+          }),
+          secretBlock(input, (key) => curlExample('gemini', input.origin, key, input.modelID), {
             file: 'Gemini streamGenerateContent',
-            code: curlExample('gemini', input.origin, input.key, input.modelID),
-          },
+          }),
         ],
       },
     ],

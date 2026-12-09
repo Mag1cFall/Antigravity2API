@@ -27,6 +27,22 @@ export default defineConfig({
   build: {
     outDir: fileURLToPath(new URL('../internal/webui/dist', import.meta.url)),
     emptyOutDir: true,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'app', tags: ['$initial'], priority: 20 },
+            {
+              name: 'shared',
+              test: /node_modules|[/\\]src[/\\](components[/\\]ui|lib)[/\\]/,
+              entriesAware: true,
+              entriesAwareMergeThreshold: 16 * 1024,
+              priority: 10,
+            },
+          ],
+        },
+      },
+    },
   },
   server: {
     proxy: {

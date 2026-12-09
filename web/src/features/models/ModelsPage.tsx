@@ -10,32 +10,20 @@ import { EmptyState, ErrorState, Loading } from '@/components/ui/states'
 import { stackThird, Table, Td, Th } from '@/components/ui/table'
 import { Tooltip } from '@/components/ui/tooltip'
 import { useAccounts } from '@/features/accounts/queries'
+import {
+  ModelGroupBadge,
+  ModelKindBadge,
+  ThinkingLevels,
+  TokenLimit,
+} from '@/features/models/ModelDetail'
+import { ApiSwitch, ModelAccountsButton } from '@/features/models/ModelSettings'
 import { useModels } from '@/features/models/queries'
-import { kindOf, type Model } from '@/features/models/types'
-import { compareBuckets, groups, nameOf } from '@/features/quota/quota'
+import { type Model } from '@/features/models/types'
+import { compareBuckets, groups } from '@/features/quota/quota'
 import { useSettings } from '@/features/settings/queries'
 import { parseMapping } from '@/features/settings/schema'
-import { formatNumber, formatTokens } from '@/lib/format'
-import { fill, useI18n, useMessages } from '@/lib/i18n'
+import { fill, useMessages } from '@/lib/i18n'
 import { changeParams } from '@/lib/params'
-
-// groupTone 是额度组标签的颜色
-const groupTone: Record<string, string> = {
-  gemini: 'bg-info-soft text-primary',
-  '3p': 'bg-violet-soft text-violet',
-}
-
-// Limit 是右对齐的 token 上限，悬停显示精确值
-function Limit({ value }: { value: number | undefined }) {
-  const m = useMessages('models')
-  const { locale } = useI18n()
-  if (!value) return <span className="text-foreground-subtle">—</span>
-  return (
-    <Tooltip label={fill(m.tokens, { count: formatNumber(value, locale) })}>
-      <span>{formatTokens(value)}</span>
-    </Tooltip>
-  )
-}
 
 // ModelRow 是模型表的一行，宽度小于 640px 时额度组标签显示在名称旁
 function ModelRow({
@@ -48,25 +36,7 @@ function ModelRow({
   ready: number
 }) {
   const m = useMessages('models')
-  const q = useMessages('quota')
-  const kind = kindOf(model)
-  const kindLabel = {
-    chat: '',
-    image: m.kindImage,
-    transcription: m.kindTranscription,
-    completion: m.kindCompletion,
-  }[kind]
   const group = model.quota_group ?? ''
-  const groupBadge = group ? (
-    <span
-      className={
-        'inline-flex h-icon items-center rounded-sm px-2 text-xs font-medium whitespace-nowrap ' +
-        (groupTone[group] ?? 'bg-muted text-foreground-muted')
-      }
-    >
-      {nameOf(q, group)}
-    </span>
-  ) : null
   return (
     <tr>
       <Td className="max-sm:basis-full">
@@ -77,12 +47,12 @@ function ModelRow({
               {fill(m.alias, { target: alias })}
             </span>
           )}
-          {kindLabel && (
-            <span className="inline-flex h-icon shrink-0 items-center rounded-sm bg-muted px-2 text-xs text-foreground-muted">
-              {kindLabel}
+          <ModelKindBadge model={model} />
+          {group && (
+            <span className="hidden max-sm:inline-flex">
+              <ModelGroupBadge group={group} />
             </span>
           )}
-          {groupBadge && <span className="hidden max-sm:inline-flex">{groupBadge}</span>}
         </div>
         <div className="flex min-w-0 items-center gap-1">
           <code className="truncate font-mono text-xs text-foreground-muted">{model.id}</code>
@@ -90,49 +60,60 @@ function ModelRow({
         </div>
       </Td>
       <Td className="max-sm:hidden">
-        {groupBadge ?? <span className="text-foreground-subtle">—</span>}
-      </Td>
-      <Td label={m.context} className={'text-right max-sm:text-left ' + stackThird}>
-        <Limit value={model.input_token_limit} />
-      </Td>
-      <Td label={m.output} className={'text-right max-sm:text-left ' + stackThird}>
-        <Limit value={model.output_token_limit} />
-      </Td>
-      <Td label={m.thinking} className="max-sm:order-1 max-sm:basis-full">
-        {model.thinking_levels?.length ? (
-          <div className="flex flex-wrap gap-1">
-            {model.thinking_levels.map((level) =>
-              level === model.default_thinking_level ? (
-                <Tooltip key={level} label={fill(m.thinkingDefault, { level })}>
-                  <span className="inline-flex h-icon items-center rounded-sm bg-primary-soft px-2 font-mono text-xs font-medium text-primary">
-                    {level}
-                  </span>
-                </Tooltip>
-              ) : (
-                <span
-                  key={level}
-                  className="inline-flex h-icon items-center rounded-sm bg-muted px-2 font-mono text-xs text-foreground-muted"
-                >
-                  {level}
-                </span>
-              ),
-            )}
-          </div>
+        {group ? (
+          <ModelGroupBadge group={group} />
         ) : (
           <span className="text-foreground-subtle">—</span>
         )}
       </Td>
-      <Td label={m.accounts} className={'text-right max-sm:text-left ' + stackThird}>
-        {model.accounts > 0 ? (
-          <span>
-            {model.accounts}
-            <span className="text-foreground-subtle"> / {ready}</span>
-          </span>
-        ) : (
-          <Tooltip label={m.noAccounts}>
-            <span className="text-error-text">0 / {ready}</span>
+      <Td label={m.context} className={'text-right max-sm:text-left ' + stackThird}>
+        <TokenLimit value={model.input_token_limit} />
+      </Td>
+      <Td label={m.output} className={'text-right max-sm:text-left ' + stackThird}>
+        <TokenLimit value={model.output_token_limit} />
+      </Td>
+      <Td
+        label={m.pricing}
+        className="text-right max-sm:order-1 max-sm:basis-full max-sm:text-left"
+      >
+        {model.pricing ? (
+          <Tooltip
+            label={fill(m.pricingValue, {
+              input: '$' + String(model.pricing.input),
+              cached: '$' + String(model.pricing.cached),
+              output: '$' + String(model.pricing.output),
+            })}
+          >
+            <span className="tabular-nums">
+              {'$' + String(model.pricing.input) + ' / $' + String(model.pricing.output)}
+            </span>
           </Tooltip>
+        ) : (
+          <span className="text-foreground-subtle">{m.pricingNone}</span>
         )}
+      </Td>
+      <Td label={m.thinking} className="max-sm:order-1 max-sm:basis-full">
+        <ThinkingLevels
+          levels={model.thinking_levels}
+          defaultLevel={model.default_thinking_level}
+        />
+      </Td>
+      <Td label={m.accounts} className={'text-right max-sm:text-left ' + stackThird}>
+        <ModelAccountsButton model={model}>
+          {model.accounts > 0 ? (
+            <span>
+              {model.accounts}
+              <span className="text-foreground-subtle"> / {ready}</span>
+            </span>
+          ) : (
+            <Tooltip label={m.noAccounts}>
+              <span className="text-error-text">0 / {ready}</span>
+            </Tooltip>
+          )}
+        </ModelAccountsButton>
+      </Td>
+      <Td label={m.apiColumn} className={'text-right max-sm:text-left ' + stackThird}>
+        <ApiSwitch model={model} />
       </Td>
     </tr>
   )
@@ -178,16 +159,14 @@ export function ModelsPage() {
     .map(({ model }) => model)
   return (
     <Card>
-      {models.isPending ? (
-        <Loading label={app.loading} />
-      ) : models.isError ? (
+      {models.isError ? (
         <ErrorState
           title={m.loadFailed}
           error={models.error}
           retryLabel={app.retry}
           onRetry={() => void models.refetch()}
         />
-      ) : list.length === 0 ? (
+      ) : !models.isPending && list.length === 0 ? (
         <EmptyState
           icon={<Boxes size={20} aria-hidden />}
           title={m.emptyTitle}
@@ -208,13 +187,17 @@ export function ModelsPage() {
                 changeParams(setParams, { group: value === 'all' ? '' : value })
               }}
               options={[
-                { value: 'all', label: m.all + ' ' + String(list.length) },
+                {
+                  value: 'all',
+                  label: models.isPending ? m.all : m.all + ' ' + String(list.length),
+                },
                 ...groups.map((value) => ({
                   value,
-                  label:
-                    q[value] +
-                    ' ' +
-                    String(list.filter((model) => model.quota_group === value).length),
+                  label: models.isPending
+                    ? q[value]
+                    : q[value] +
+                      ' ' +
+                      String(list.filter((model) => model.quota_group === value).length),
                 })),
               ]}
             />
@@ -229,7 +212,9 @@ export function ModelsPage() {
               className="w-full max-w-field sm:ml-auto"
             />
           </CardToolbar>
-          {visible.length === 0 ? (
+          {models.isPending ? (
+            <Loading label={app.loading} rows={6} />
+          ) : visible.length === 0 ? (
             <EmptyState
               icon={<Boxes size={20} aria-hidden />}
               title={m.noMatchTitle}
@@ -251,8 +236,10 @@ export function ModelsPage() {
                 <col className="w-[140px]" />
                 <col className="w-[104px]" />
                 <col className="w-[104px]" />
+                <col className="w-[112px]" />
                 <col className="w-[200px]" />
                 <col className="w-[112px]" />
+                <col className="w-[72px]" />
               </colgroup>
               <thead>
                 <tr>
@@ -260,10 +247,20 @@ export function ModelsPage() {
                   <Th>{m.group}</Th>
                   <Th className="text-right">{m.context}</Th>
                   <Th className="text-right">{m.output}</Th>
+                  <Th className="text-right">
+                    <Tooltip label={m.pricingHint}>
+                      <span>{m.pricing}</span>
+                    </Tooltip>
+                  </Th>
                   <Th>{m.thinking}</Th>
                   <Th className="text-right">
                     <Tooltip label={m.accountsHint}>
                       <span>{m.accounts}</span>
+                    </Tooltip>
+                  </Th>
+                  <Th className="text-right">
+                    <Tooltip label={m.apiColumnHint}>
+                      <span>{m.apiColumn}</span>
                     </Tooltip>
                   </Th>
                 </tr>

@@ -1,8 +1,8 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { History } from 'lucide-react'
+import { memo, useCallback } from 'react'
 import { useSearchParams } from 'react-router'
 
-import { useConnection } from '@/app/events'
 import { Button } from '@/components/ui/button'
 import { Card, CardToolbar } from '@/components/ui/card'
 import { SearchInput } from '@/components/ui/search-input'
@@ -55,6 +55,132 @@ function failureNote(record: RequestRecord, m: Catalog['requests']): string {
     .join(' · ')
 }
 
+// RequestsTable 渲染历史请求列表并记忆化，避免开关详情对话框时整表重绘
+const RequestsTable = memo(function RequestsTable({
+  items,
+  stale,
+  now,
+  onOpen,
+}: {
+  items: RequestRecord[]
+  stale: boolean
+  now: Date
+  onOpen: (id: string) => void
+}) {
+  const m = useMessages('requests')
+  const u = useMessages('usage')
+  const { locale } = useI18n()
+  return (
+    <Table label={m.title} fixed stack minWidth={820}>
+      <colgroup>
+        <col className="w-[128px]" />
+        <col className="w-[144px]" />
+        <col className="w-[72px]" />
+        <col />
+        <col className="w-[200px] max-xl:hidden" />
+        <col className="w-[88px] max-xl:hidden" />
+        <col className="w-[88px]" />
+        <col className="w-[168px]" />
+        <col className="w-[104px]" />
+      </colgroup>
+      <thead>
+        <tr>
+          <Th>{m.time}</Th>
+          <Th>{m.state}</Th>
+          <Th className="text-right">{m.status}</Th>
+          <Th>{m.model}</Th>
+          <Th className="max-xl:hidden">{m.account}</Th>
+          <Th className="text-right max-xl:hidden">{m.firstEvent}</Th>
+          <Th className="text-right">{m.duration}</Th>
+          <Th className="text-right">{m.tokens}</Th>
+          <Th className="text-right">{m.cost}</Th>
+        </tr>
+      </thead>
+      <tbody
+        aria-busy={stale || undefined}
+        className={'transition-opacity ' + (stale ? 'opacity-55' : '')}
+      >
+        {items.map((record) => (
+          <tr
+            key={record.id}
+            className="cursor-pointer hover:bg-muted"
+            onClick={() => {
+              if (window.getSelection()?.toString()) return
+              onOpen(record.id)
+            }}
+          >
+            <Td className="whitespace-nowrap">
+              <button
+                type="button"
+                aria-label={fill(m.open, { id: record.id })}
+                className="rounded-sm text-left hover:text-primary"
+              >
+                {formatDateTime(new Date(record.time), now, locale)}
+              </button>
+              <div className="mt-1 text-xs text-foreground-muted">
+                {protocolName(record.protocol)}
+              </div>
+            </Td>
+            <Td>
+              <RequestStateBadge state={record.state} />
+            </Td>
+            <Td
+              className={
+                'text-right max-sm:ml-auto ' +
+                (record.status >= 400 ? 'text-error-text' : 'text-foreground')
+              }
+            >
+              {record.status || m.none}
+            </Td>
+            <Td className="max-sm:basis-full">
+              <Tooltip label={record.model}>
+                <div className="truncate font-mono text-xs">{record.model}</div>
+              </Tooltip>
+              {record.error && (
+                <div className="mt-1 line-clamp-2 text-xs break-words text-error-text">
+                  {failureNote(record, m) && (
+                    <span className="font-medium">{failureNote(record, m)} · </span>
+                  )}
+                  {serverText(record.error)}
+                </div>
+              )}
+            </Td>
+            <Tooltip label={record.account || u.noAccountHint}>
+              <Td className="truncate text-xs text-foreground-muted max-xl:hidden">
+                {record.account || u.noAccount}
+              </Td>
+            </Tooltip>
+            <Td className="text-right whitespace-nowrap max-xl:hidden">
+              {record.first_event_ms ? formatDuration(record.first_event_ms, locale) : m.none}
+            </Td>
+            <Td label={m.duration} className="text-right whitespace-nowrap max-sm:text-left">
+              {formatDuration(record.duration_ms, locale)}
+            </Td>
+            <Td label={m.tokens} className="text-right whitespace-nowrap max-sm:text-left">
+              {formatCompact(record.input_tokens, locale)}
+              <span className="text-foreground-subtle"> · </span>
+              <span className="text-success-text">
+                {formatCompact(record.cached_tokens, locale)}
+              </span>
+              <span className="text-foreground-subtle"> · </span>
+              {formatCompact(record.reasoning_tokens + record.reply_tokens, locale)}
+            </Td>
+            <Td label={m.cost} className="text-right whitespace-nowrap max-sm:text-left">
+              {record.cost_usd === null ? (
+                <Tooltip label={m.unpriced}>
+                  <span className="text-foreground-muted">{m.none}</span>
+                </Tooltip>
+              ) : (
+                formatCost(record.cost_usd, locale)
+              )}
+            </Td>
+          </tr>
+        ))}
+      </tbody>
+    </Table>
+  )
+})
+
 // RequestsPage 是请求记录：筛选、分页与详情，全部状态保存在 URL；事件流的初始快照到达后进行中的请求与记录一起显示；宽度小于 640px 时每个请求一张卡片
 export function RequestsPage() {
   const m = useMessages('requests')
@@ -71,16 +197,25 @@ export function RequestsPage() {
       api<RequestPage>('/api/usage/records?' + apiQuery(filter, new Date()).toString()),
     placeholderData: keepPreviousData,
   })
-  const connection = useConnection()
+  const stale = page.isFetching && page.isPlaceholderData
   const filtered =
     filter.range !== '24h' ||
     filter.custom !== undefined ||
     Boolean(filter.state || filter.protocol || filter.model || filter.account || filter.q)
 
   // update 修改筛选条件，changes 不含 cursor 时回到第一页
-  const update = (changes: Record<string, string>, push = false) => {
-    changeParams(setParams, { cursor: '', ...changes }, push)
-  }
+  const update = useCallback(
+    (changes: Record<string, string>, push = false) => {
+      changeParams(setParams, { cursor: '', ...changes }, push)
+    },
+    [setParams],
+  )
+  const openRecord = useCallback(
+    (id: string) => {
+      update({ id, cursor: filter.cursor }, true)
+    },
+    [update, filter.cursor],
+  )
   const rangeLabels: Record<RangeKey, string> = {
     '1h': m.range1h,
     '24h': m.range24h,
@@ -94,7 +229,6 @@ export function RequestsPage() {
   csvQuery.delete('cursor')
   const base = window.location.origin + '/v1'
 
-  if (connection === 'connecting') return <Loading label={app.loading} />
   return (
     <>
       <RunningRequests />
@@ -230,114 +364,7 @@ export function RequestsPage() {
           )
         ) : (
           <>
-            <Table label={m.title} fixed stack minWidth={820}>
-              <colgroup>
-                <col className="w-[128px]" />
-                <col className="w-[144px]" />
-                <col className="w-[72px]" />
-                <col />
-                <col className="w-[200px] max-xl:hidden" />
-                <col className="w-[88px] max-xl:hidden" />
-                <col className="w-[88px]" />
-                <col className="w-[168px]" />
-                <col className="w-[104px]" />
-              </colgroup>
-              <thead>
-                <tr>
-                  <Th>{m.time}</Th>
-                  <Th>{m.state}</Th>
-                  <Th className="text-right">{m.status}</Th>
-                  <Th>{m.model}</Th>
-                  <Th className="max-xl:hidden">{m.account}</Th>
-                  <Th className="text-right max-xl:hidden">{m.firstEvent}</Th>
-                  <Th className="text-right">{m.duration}</Th>
-                  <Th className="text-right">{m.tokens}</Th>
-                  <Th className="text-right">{m.cost}</Th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((record) => (
-                  <tr
-                    key={record.id}
-                    className="cursor-pointer hover:bg-muted"
-                    onClick={() => {
-                      update({ id: record.id, cursor: filter.cursor }, true)
-                    }}
-                  >
-                    <Td className="whitespace-nowrap">
-                      <button
-                        type="button"
-                        aria-label={fill(m.open, { id: record.id })}
-                        className="rounded-sm text-left hover:text-primary"
-                      >
-                        {formatDateTime(new Date(record.time), now, locale)}
-                      </button>
-                      <div className="mt-1 text-xs text-foreground-muted">
-                        {protocolName(record.protocol)}
-                      </div>
-                    </Td>
-                    <Td>
-                      <RequestStateBadge state={record.state} />
-                    </Td>
-                    <Td
-                      className={
-                        'text-right max-sm:ml-auto ' +
-                        (record.status >= 400 ? 'text-error-text' : 'text-foreground')
-                      }
-                    >
-                      {record.status || m.none}
-                    </Td>
-                    <Td className="max-sm:basis-full">
-                      <Tooltip label={record.model}>
-                        <div className="truncate font-mono text-xs">{record.model}</div>
-                      </Tooltip>
-                      {record.error && (
-                        <div className="mt-1 line-clamp-2 text-xs break-words text-error-text">
-                          {failureNote(record, m) && (
-                            <span className="font-medium">{failureNote(record, m)} · </span>
-                          )}
-                          {serverText(record.error)}
-                        </div>
-                      )}
-                    </Td>
-                    <Tooltip label={record.account}>
-                      <Td className="truncate text-xs text-foreground-muted max-xl:hidden">
-                        {record.account || m.none}
-                      </Td>
-                    </Tooltip>
-                    <Td className="text-right whitespace-nowrap max-xl:hidden">
-                      {record.first_event_ms
-                        ? formatDuration(record.first_event_ms, locale)
-                        : m.none}
-                    </Td>
-                    <Td
-                      label={m.duration}
-                      className="text-right whitespace-nowrap max-sm:text-left"
-                    >
-                      {formatDuration(record.duration_ms, locale)}
-                    </Td>
-                    <Td label={m.tokens} className="text-right whitespace-nowrap max-sm:text-left">
-                      {formatCompact(record.input_tokens, locale)}
-                      <span className="text-foreground-subtle"> · </span>
-                      <span className="text-success-text">
-                        {formatCompact(record.cached_tokens, locale)}
-                      </span>
-                      <span className="text-foreground-subtle"> · </span>
-                      {formatCompact(record.reasoning_tokens + record.reply_tokens, locale)}
-                    </Td>
-                    <Td label={m.cost} className="text-right whitespace-nowrap max-sm:text-left">
-                      {record.cost_usd === null ? (
-                        <Tooltip label={m.unpriced}>
-                          <span className="text-foreground-muted">{m.none}</span>
-                        </Tooltip>
-                      ) : (
-                        formatCost(record.cost_usd, locale)
-                      )}
-                    </Td>
-                  </tr>
-                ))}
-              </tbody>
-            </Table>
+            <RequestsTable items={items} stale={stale} now={now} onOpen={openRecord} />
             <div className="flex flex-wrap items-center justify-end gap-3 border-t border-border px-4 py-2">
               <p className="mr-auto text-sm text-foreground-muted">
                 {fill(m.pageCost, { cost: formatCost(pageCost, locale) })}
@@ -346,6 +373,7 @@ export function RequestsPage() {
               {filter.cursor && (
                 <Button
                   size="sm"
+                  disabled={stale}
                   onClick={() => {
                     update({ cursor: '' }, true)
                   }}
@@ -356,7 +384,7 @@ export function RequestsPage() {
               {page.data.next_cursor && (
                 <Button
                   size="sm"
-                  loading={page.isFetching && page.isPlaceholderData}
+                  loading={stale}
                   onClick={() => {
                     update({ cursor: page.data.next_cursor ?? '' }, true)
                   }}

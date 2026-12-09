@@ -4,19 +4,6 @@
 
 将 Google Antigravity 的 Agent 模型转换为 OpenAI、Claude 和 Gemini 兼容 API。
 
-<table>
-  <tr>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.webp"><img src="docs/images/dashboard-light.webp" alt="仪表盘"></picture><br><b>仪表盘</b><br>额度与请求概览</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/accounts-dark.webp"><img src="docs/images/accounts-light.webp" alt="账户"></picture><br><b>账户</b><br>额度、状态与设备</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/connect-dark.webp"><img src="docs/images/connect-light.webp" alt="接入"></picture><br><b>接入</b><br>客户端配置</td>
-  </tr>
-  <tr>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/models-dark.webp"><img src="docs/images/models-light.webp" alt="模型"></picture><br><b>模型</b><br>实时目录</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/usage-dark.webp"><img src="docs/images/usage-light.webp" alt="用量"></picture><br><b>用量</b><br>请求与 token</td>
-    <td width="33%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/prompt-dark.webp"><img src="docs/images/prompt-light.webp" alt="系统提示"></picture><br><b>系统提示</b><br>四档原文</td>
-  </tr>
-</table>
-
 ## 特性
 
 - **OpenAI 兼容**：`/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/models`、`/v1/images`、`/v1/audio`、`/v1/files`
@@ -44,23 +31,18 @@
 
 ## 支持的模型
 
-| 模型 ID | 名称 | 思考档位 |
-| --- | --- | --- |
-| `gemini-4-neon` | Gemini 4 Neon | Low、Medium、High、XHigh |
-| `gemini-4-carbon` | Gemini 4 Carbon | Low、Medium、High |
-| `gemini-4-argon` | Gemini 4 Argon | Low、Medium、High |
-| `gemini-4-hydrogen` | Gemini 4 Hydrogen | Low、Medium、High、XHigh |
-| `gemini-pro-orchestrator-neon` | Orchestrator (Neon) | — |
-| `gemini-pro-orchestrator` | Orchestrator (Carbon) | — |
-| `gemini-pro-orchestrator-argon` | Orchestrator (Argon) | — |
-| `gemini-3.8-flash` | Gemini 3.8 Flash | Low、Medium、High |
-| `claude-opus-5-5` | Claude Opus 5.5 | Low、Medium、High |
-| `claude-sonnet-5-5` | Claude Sonnet 5.5 | Low、Medium、High |
-| `gpt-oss-120b` | GPT-OSS 120B | Medium |
+可用模型以各账户的 Antigravity 模型目录为准，管理端“模型”页列出当前全部模型、思考档位与能力：
+
+| 类别 | 例子 |
+| --- | --- |
+| Gemini Agent 模型 | `gemini-4-neon`、`gemini-4-hydrogen` |
+| Orchestrator | `gemini-pro-orchestrator-neon` |
+| Claude | `claude-opus-5-5`、`claude-sonnet-5-5` |
+| 图像生成与语音转写 | `gemini-3.1-flash-image`、`proactive-observer-v10` |
 
 服务启动时读取各账户的 Antigravity 模型目录并保存到 `RUNTIME_DIR/catalogs/`，运行后以 `/v1/models` 为准：
 
-- 上表是官方客户端模型选择器中的 Agent 模型，带思考档位的条目同时给出可选思考档位与默认档位：OpenAI 格式为 `supported_reasoning_levels` 与 `default_reasoning_level`，Anthropic 格式为 `thinking_levels` 与 `default_thinking_level`，Gemini 格式为 `thinkingLevels` 与 `defaultThinkingLevel`
+- 官方客户端模型选择器中的 Agent 模型排在最前，带思考档位的条目同时给出可选思考档位与默认档位：OpenAI 格式为 `supported_reasoning_levels` 与 `default_reasoning_level`，Anthropic 格式为 `thinking_levels` 与 `default_thinking_level`，Gemini 格式为 `thinkingLevels` 与 `defaultThinkingLevel`
 - 目录中的图像生成模型（例如 `gemini-3.1-flash-image`）与语音转写模型（例如 `proactive-observer-v10`）随后列出，能力分别标注 `image_generation` 与 `transcription`
 - 目录中其他可用条目以目录 ID 公开，例如 Pro 账户目录中的 `claude-sonnet-4-6` 与 `claude-opus-4-6-thinking`
 - 重启后账户初始化完成前，`/v1/models` 列出上一次保存的目录；只在初始化未完成的账户目录中的模型返回 503
@@ -109,7 +91,7 @@
 ./antigravity2api login
 ```
 
-`login` 在系统浏览器中打开 Google 授权页，完成后账户保存到 `auth/<邮箱>/`，服务启动时按官方客户端顺序完成初始化。无浏览器环境（如 SSH 服务器）使用授权码登录：
+`login` 在系统浏览器中打开 Google 授权页，完成后账户保存到 `auth/<邮箱>/`，服务启动时按官方客户端顺序完成初始化；终端同时接受粘贴，浏览器不在本机时把登录后地址栏中以 `http://localhost` 开头的地址粘贴回终端即可。无浏览器环境（如 SSH 服务器）使用授权码登录：
 
 ```bash
 ./antigravity2api login --code
@@ -251,7 +233,7 @@ GET    /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateCon
 - **访问与登录**：浏览器打开 `http://127.0.0.1:8017/` 进入管理端（接口位于 `/api/*`）；本机回环地址免登录，设置 `ADMIN_AUTH_ENABLED=true`、`ADMIN_USERNAME` 与 `ADMIN_PASSWORD` 后可从其他设备登录
 - **反向代理**：经反向代理访问时原样转发 `Host`（如 nginx `proxy_set_header Host $http_host;`），管理端按访问域名识别远程访问并要求登录
 - **配置生效**：设置页保存的配置写回 `.env`；`LISTEN`、`AUTH_DIR` 与 `RUNTIME_DIR` 重启生效，其余项下一次请求生效
-- **在线更新**：设置页“关于”显示 GitHub 最新发行版，确认后经 `PROXY` 下载对应平台发行包、校验 SHA-256、替换程序并重启；Docker 部署随镜像更新
+- **在线更新**：设置页“关于”显示 GitHub 最新发行版，确认后经 `PROXY` 下载对应平台发行包、替换程序并重启；Docker 部署随镜像更新
 
 ## 客户端接入
 
@@ -259,6 +241,7 @@ OpenAI SDK 的 base URL 使用 `http://127.0.0.1:8017/v1`，Anthropic 与 Google
 
 - 管理端的接入页按当前地址、API key 与实时模型目录生成 Claude Code、Codex、OpenCode、OpenClaw、Magpie、pi、omp、dsh、Cherry Studio 与 curl 的配置，可直接复制
 - OpenCode、OpenClaw、pi、omp、dsh 与 Cherry Studio 支持切换接入协议；Claude Code、Codex、OpenCode、OpenClaw、pi、Cherry Studio 与 Magpie 提供一键导入链接
+- 在运行服务的电脑上打开接入页时，Claude Code、Codex 与 OpenCode 可以直接写入本机配置文件：只改接入本服务所需的键，原文件备份在同一目录（`<文件名>.antigravity2api.bak`），“还原”把这些键恢复为写入前的值，写入之后文件里的其他改动保留
 - 接入页同时列出全部接口与常用能力，点开可查看主要参数、curl 示例与官方文档
 
 ```bash
@@ -266,7 +249,7 @@ curl http://127.0.0.1:8017/v1/chat/completions \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gemini-3.8-flash",
+    "model": "gemini-4-hydrogen",
     "messages": [{"role": "user", "content": "Hello"}],
     "reasoning_effort": "medium",
     "stream": true
@@ -282,12 +265,12 @@ export ANTHROPIC_MODEL=claude-opus-5-5
 claude
 ```
 
-Claude Code 后台任务使用的小模型名可用 `MODEL_MAPPING` 映射到目录中的模型，例如 `MODEL_MAPPING=claude-haiku-5-5:gemini-3.8-flash-low`；管理端模型页的“模型映射”可逐行添加与修改。
+Claude Code 后台任务使用的小模型名可用 `MODEL_MAPPING` 映射到目录中的模型，例如 `MODEL_MAPPING=claude-haiku-5-5:gemini-4-hydrogen-low`；管理端模型页的“模型映射”可逐行添加与修改。
 
 Codex（`~/.codex/config.toml`）：
 
 ```toml
-model = "gemini-3.8-flash"
+model = "gemini-4-hydrogen"
 model_provider = "antigravity"
 
 [model_providers.antigravity]
@@ -320,25 +303,34 @@ Google 会直接拒绝系统提示中含某些客户端身份句与说明文字�
 | 变量 | 说明 | 默认值 |
 | --- | --- | --- |
 | `LISTEN` | 监听地址（公开 API、管理 API 与管理端） | `127.0.0.1:8017` |
+| `OPEN_UI` | 命令行版启动后是否用系统浏览器打开管理端（`true` 或 `false`，显式 `--open-ui` 优先） | 未设置（无启动参数时打开） |
 | `API_KEYS` | 公开 API key，逗号分隔 | 空 |
 | `API_KEY_ACCOUNTS` | API key 绑定的账户（`key:账户\|账户`，逗号分隔） | 空 |
 | `API_KEY_NAMES` | API key 备注名（`key:备注名`，逗号分隔），在管理端显示 | 空 |
 | `AUTH_DIR` | 账户目录 | `auth` |
 | `RUNTIME_DIR` | 运行数据目录（账本、日志、文件、媒体、会话与目录缓存） | `runtime` |
+| `HIDE_DOCK_ICON` | macOS 桌面版只在菜单栏显示图标，不显示 Dock 图标 | `false` |
+| `CLIENT_VERSION` | 对上游声明的 Antigravity 官方客户端版本：`2.39.0` 或 `2.38.0` | `2.39.0` |
 | `PROXY` | 全局 HTTP、HTTPS 或 SOCKS5 代理（逗号分隔组成代理池） | 空 |
 | `SYSTEM_PROMPT` | 系统提示档位：`full`、`medium`、`aggressive`、`custom` | `full` |
 | `SYSTEM_PROMPT_TEMPLATE` | `custom` 档位系统指令模板（多行用双引号加 `\n`） | `medium` 档系统指令 |
 | `SYSTEM_PROMPT_USER_TEMPLATE` | `custom` 档位用户消息模板，为空时原样发送 | `medium` 档用户包装 |
 | `REJECTED_RULES` | 自定义拒绝句规则，与自动更新列表合并，语法见 `rules/rejected.txt` | 空 |
 | `MODEL_MAPPING` | 客户端模型名映射（`别名:模型 ID`，逗号分隔） | 空 |
+| `MODEL_ACCOUNTS` | 模型可用的账户，每项写成 `模型 ID:账户\|账户`，未列出的模型可用全部账户；也可在模型页点可用账户数勾选 | 空 |
+| `HIDE_MODELS` | 不在 API 中显示的模型 ID，逗号分隔；这些模型不出现在 `/v1/models`，请求时返回模型已在设置中隐藏的错误；也可在模型页逐个切换 | 空 |
 | `MEDIA_OUTPUT` | 生成媒体输出方式：`inline` 或 `url` | `inline` |
 | `MEDIA_BASE_URL` | 媒体链接使用的服务地址，如 `https://ai.example.com` | 空 |
 | `ACCOUNT_CONCURRENCY` | 单账户同时处理的请求数 | `2` |
+| `MAX_ACCOUNT_SWITCHES` | 上游返回 403、5xx、容量不足等非额度错误时一个请求最多换几次账户，`0` 为不换号 | `3` |
+| `MAX_QUOTA_SWITCHES` | 同一请求内因额度用尽（429）换账户的次数上限；`off` 为不限制，`0` 为不换号，超出后返回最后一次 429 | `off` |
+| `ACCOUNT_SWITCH_INTERVAL` | 同一请求内前一个账户失败后，下一个账户发出请求前从上次失败起等待的最短秒数；`off` 为不等待 | `off` |
 | `ROUTING_STRATEGY` | 调度策略：`round-robin` 或 `fill-first` | `round-robin` |
 | `PREFER_LOWER_TIER_MODELS` | 优先使用低套餐账户的模型 ID，逗号分隔 | 空 |
 | `REQUEST_TIMEOUT` | 等待首个上游事件及相邻两事件之间的最长时长 | `5m` |
 | `FIRST_EVENT_HEDGE` | 首字超时备用请求策略：`auto`、正整数秒或 `off` | `auto` |
-| `FIRST_EVENT_HEDGE_MODELS` | 发起备用请求的模型 ID，逗号分隔 | `gemini-4-carbon,gemini-4-argon` |
+| `FIRST_EVENT_HEDGE_MODELS` | 发起备用请求的模型 ID，逗号分隔 | `gemini-4-carbon` |
+| `FIRST_EVENT_TIMEOUT` | 单次尝试从取得账户起等待首个上游事件的最长时间，到时取消并换号，取值 `off` 或正整数秒 | `off` |
 | `NONSTREAM_KEEPALIVE` | 非流式请求等待保活 | `true` |
 | `FAKE_STREAM` | 流式请求先收齐完整结果再按流式输出，中途失败时换号重生成 | `false` |
 | `QUOTA_REFRESH_INTERVAL` | 后台刷新全部账户（含停用账户）额度的间隔，最短 `1m`，`0` 关闭 | `15m` |
@@ -362,7 +354,7 @@ Google 会直接拒绝系统提示中含某些客户端身份句与说明文字�
 - `FIRST_EVENT_HEDGE` 与 `FIRST_EVENT_HEDGE_MODELS`：原请求迟迟未出首字时用空闲账户（其他账户优先，否则用原账户的空闲槽位）发起备用请求，先出首字的一方继续、另一方取消，后台 Responses 不发起；`auto` 按各模型近 24 小时首字等待的 p95（样本少于 20 次或请求正文超过近期 p95 字节数时不发起），正整数为等待秒数，`off` 关闭；备用请求同样计入账户额度
 - `NONSTREAM_KEEPALIVE`：非流式请求等待超过 10 秒时先返回 200，之后每 10 秒写出一个换行，避免反向代理因长时间无数据断开连接
 - `QUOTA_RESERVE_PERCENT`：账户某个额度组的 5 小时或每周剩余比例不高于此百分比时，调度跳过该组直到窗口重置；`0` 时只跳过已用尽的组
-- `WEEKLY_QUOTA_WARMUP`：每次自动刷新额度后，为每周额度窗口尚未开始计时的就绪账户发一条 `Hi` 启动计时；同一账户的每个额度组 6 天内最多一次
+- `WEEKLY_QUOTA_WARMUP`：每次自动刷新额度后，为一个每周额度窗口尚未开始计时的就绪账户发一条 `Hi` 启动计时，多个账户按刷新周期依次进行；同一账户的每个额度组 6 天内最多一次
 - `LOG_MAX_TOTAL_MB`：保留 `LOG_MAX_TOTAL_MB / 10 − 1` 个轮转文件，超出时删除最旧的
 - `REQUEST_LOG_BODIES`：保存公开请求与响应正文和成功请求的上游尝试正文，失败请求的上游尝试正文始终保存；各截断到 64 KiB，各保留最近 1000 条
 
@@ -372,12 +364,13 @@ Google 会直接拒绝系统提示中含某些客户端身份句与说明文字�
 
 | 命令 | 作用 |
 | --- | --- |
-| `serve` | 运行服务；`--open-ui` 在就绪后打开管理端 |
+| `serve` | 运行服务；`--open-ui` 在就绪后打开管理端（优先于 `OPEN_UI`） |
 | `login` | 登录 Google 账户并加入账户库 |
 | `import` | 导入本机 Antigravity 官方客户端的账户 |
 | `switch <邮箱>` | 把本机官方客户端切换到账户库中的该账户 |
 | `accounts` | 读取账户目录，按添加时间列出账户、套餐、启用状态与添加时间 |
 | `status` | 查看运行中服务与各账户的状态 |
+| `health` | 检查运行中的服务是否应答，供 Docker 健康检查使用 |
 | `version` | 打印程序版本 |
 
 - `login` 参数：默认浏览器登录；`--code` 粘贴授权码登录；`--remote <地址> --token <令牌>` 上传到远程服务（可与 `--code` 同用）；`--proxy <URL>` 指定本次登录代理并绑定到该账户（`direct` 直连，可与其他参数同用）；`--cloud --provider <名称>` 在本机以 Continue with Google Cloud 的企业 WIF 方式登录（不与 `--code`、`--remote` 同用）
@@ -385,9 +378,19 @@ Google 会直接拒绝系统提示中含某些客户端身份句与说明文字�
 - 通用覆盖参数：各命令均接受 `--listen`、`--auth`、`--runtime` 与 `--proxy`，覆盖 `LISTEN`、`AUTH_DIR`、`RUNTIME_DIR` 与 `PROXY`（`login` 的 `--proxy` 见上）
 - 退出码与桌面版：出错时向标准错误写明原因并以退出码 1 结束（如服务未运行时 `status` 打印 `服务未在 <LISTEN> 运行: <原因>`）；`accounts` 与 `status` 输出格式见 [开发文档](docs/development.md#子命令输出)；桌面版可执行文件同样接受上述子命令，无子命令时打开桌面窗口，`--hidden` 启动后只显示托盘
 
-## 文档
+## 详细文档
 
-- [开发与贡献](docs/development.md)：环境构建、目录结构、配置、账户调度、管理 API 与测试
-- [协议参考](docs/protocol.md)：登录、初始化、请求信封、伴随请求与流式解码
-- [运行日志与请求账本](docs/logging.md)：日志格式、事件清单、SQLite 账本、费用与管理事件流
-- [逆向指南](docs/reverse-engineering.md)：官方客户端抓包、静态分析与新版本对齐
+- [开发与贡献](docs/development.md)
+- [Antigravity Cloud Code 协议参考](docs/protocol.md)
+- [运行日志与请求账本](docs/logging.md)
+- [Antigravity 官方客户端逆向指南](docs/reverse-engineering.md)
+
+## 📈 Star History
+
+<a href="https://star-history.com/#Mag1cFall/Antigravity2API&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Mag1cFall/Antigravity2API&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Mag1cFall/Antigravity2API&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=Mag1cFall/Antigravity2API&type=Date" />
+  </picture>
+</a>

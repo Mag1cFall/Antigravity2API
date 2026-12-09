@@ -367,6 +367,7 @@ func (request chatRequest) toGenerateRequest(id string) (antigravity.GenerateReq
 		}
 		tools.GoogleSearch = json.RawMessage(`{}`)
 	}
+	tools.ToolConfig = searchOnlyChoice(tools.ToolConfig, tools)
 	tools.ToolConfig.ParallelCalls = request.ParallelToolCalls
 	config, err := request.generationConfig()
 	if err != nil {

@@ -47,7 +47,7 @@ type WIFLogin struct {
 
 // LoginWIF 在本机回环端口等待 auth.cloud.google 的授权回调，open 负责打开授权链接，授权码经 STS 换取 token
 func LoginWIF(ctx context.Context, provider string, proxy Proxy, open func(url string) error) (*WIFLogin, error) {
-	token, err := loginLoopback(ctx, OAuthConfigWIF, proxy, open, oauth2.SetAuthURLParam("provider", provider))
+	token, err := loginLoopback(ctx, OAuthConfigWIF, proxy, open, nil, oauth2.SetAuthURLParam("provider_name", provider))
 	if err != nil {
 		return nil, err
 	}

@@ -28,8 +28,11 @@ import (
 	"github.com/Mag1cFall/Antigravity2API/internal/antigravity"
 )
 
-// updaterUserAgent 是官方客户端的 Electron 网络栈经 HTTP 代理建立隧道时 CONNECT 携带的 User-Agent
-const updaterUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/" + antigravity.ClientVersion + " Chrome/" + antigravity.ChromeVersion + " Electron/" + antigravity.ElectronVersion + " Safari/537.36"
+// updaterUserAgent 返回官方客户端的 Electron 网络栈经 HTTP 代理建立隧道时 CONNECT 携带的 User-Agent
+func updaterUserAgent() string {
+	p := antigravity.ActiveVersion()
+	return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/" + p.Version + " Chrome/" + p.Chrome + " Electron/" + p.Electron + " Safari/537.36"
+}
 
 // updaterSettings 是官方更新器 HTTP/2 连接的 SETTINGS，顺序与取值同 Chromium 152
 var updaterSettings = []http2.Setting{
@@ -122,15 +125,26 @@ func (u *updater) get(ctx context.Context, target *url.URL, headers [][2]string,
 	var quic chan updaterDial[*h3Conn]
 	flight := make(chan struct{})
 	dialCtx := ctx
+	h3Ctx, cancelH3 := context.WithCancel(ctx)
+	defer cancelH3()
+	h3Done := make(chan struct{})
+	defer close(h3Done)
 	if proxy == nil && time.Now().Before(u.h3) {
-		quic = make(chan updaterDial[*h3Conn], 1)
+		quic = make(chan updaterDial[*h3Conn])
 		dialCtx = context.WithoutCancel(ctx)
 		go func() {
-			conn, err := dialH3(dialCtx, target.Hostname(), sync.OnceFunc(func() { close(flight) }))
+			conn, err := dialH3(h3Ctx, target.Hostname(), sync.OnceFunc(func() { close(flight) }))
 			if err == nil {
-				err = conn.confirm()
+				if err = conn.confirm(h3Ctx); err != nil {
+					conn.close()
+					conn = nil
+				}
 			}
-			quic <- updaterDial[*h3Conn]{conn, err}
+			select {
+			case quic <- updaterDial[*h3Conn]{conn, err}:
+			case <-h3Done:
+				conn.close()
+			}
 		}()
 	} else {
 		close(flight)
@@ -172,6 +186,7 @@ func (u *updater) get(ctx context.Context, target *url.URL, headers [][2]string,
 			}
 			u.late, tcp = tcp, nil
 			status, altSvc, body, err = dial.conn.get(ctx, target, headers)
+			dial.conn.close()
 		case <-ctx.Done():
 			u.late = tcp
 			return 0, nil, ctx.Err()
@@ -275,7 +290,7 @@ func tunnel(ctx context.Context, dialer *net.Dialer, proxy *url.URL, address str
 		}
 		conn = secure
 	}
-	request := "CONNECT " + address + " HTTP/1.1\r\nHost: " + address + "\r\nProxy-Connection: keep-alive\r\nUser-Agent: " + updaterUserAgent + "\r\n"
+	request := "CONNECT " + address + " HTTP/1.1\r\nHost: " + address + "\r\nProxy-Connection: keep-alive\r\nUser-Agent: " + updaterUserAgent() + "\r\n"
 	if proxy.User != nil {
 		password, _ := proxy.User.Password()
 		request += "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(proxy.User.Username()+":"+password)) + "\r\n"

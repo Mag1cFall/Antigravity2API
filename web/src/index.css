@@ -120,11 +120,11 @@
 
   --animate-*: initial;
   --animate-fade-in: fade-in 200ms var(--ease-out);
-  --animate-fade-out: fade-out 150ms var(--ease-in);
+  --animate-fade-out: fade-out 150ms var(--ease-in) forwards;
   --animate-pop-in: pop-in 200ms var(--ease-out);
-  --animate-pop-out: pop-out 150ms var(--ease-in);
+  --animate-pop-out: pop-out 150ms var(--ease-in) forwards;
   --animate-sheet-in: sheet-in 200ms var(--ease-out);
-  --animate-sheet-out: sheet-out 150ms var(--ease-in);
+  --animate-sheet-out: sheet-out 150ms var(--ease-in) forwards;
   --animate-drop-in: drop-in 150ms var(--ease-out);
   --animate-toast-in: toast-in 200ms var(--ease-out);
   --animate-toast-out: toast-out 150ms var(--ease-in);
@@ -144,13 +144,13 @@
   @keyframes pop-in {
     from {
       opacity: 0;
-      transform: translateY(-8px);
+      transform: translateY(-6px) scale(0.98);
     }
   }
   @keyframes pop-out {
     to {
       opacity: 0;
-      transform: translateY(-4px);
+      transform: translateY(-4px) scale(0.98);
     }
   }
   @keyframes sheet-in {
@@ -223,7 +223,7 @@
   max-height: calc(100dvh - 64px);
 }
 @utility grid-cols-log {
-  grid-template-columns: auto 48px minmax(0, 160px) minmax(0, 1fr);
+  grid-template-columns: auto 56px minmax(0, 160px) minmax(0, 1fr);
 }
 @utility safe-x {
   padding-left: env(safe-area-inset-left);

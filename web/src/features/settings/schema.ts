@@ -58,6 +58,7 @@ interface SchemaMessages {
   errDuration: string
   errLogTotal: string
   errReserve: string
+  errSwitches: string
   errAdminUser: string
   errAdminPassword: string
   errMediaBase: string
@@ -72,6 +73,8 @@ export function settingsSchema(m: SchemaMessages, passwordSet: boolean) {
       LISTEN: z.string().trim().refine(validListen, m.errListen),
       AUTH_DIR: z.string().trim().min(1, m.errRequired),
       RUNTIME_DIR: z.string().trim().min(1, m.errRequired),
+      HIDE_DOCK_ICON: z.boolean(),
+      CLIENT_VERSION: z.enum(['2.39.0', '2.38.0']),
       MEDIA_OUTPUT: z.enum(['inline', 'url']),
       MEDIA_BASE_URL: z.string().trim().refine(validBaseURL, m.errMediaBase),
       PROXY: z.string().refine((value) => proxyLines(value).every(validProxy), m.errProxy),
@@ -80,11 +83,18 @@ export function settingsSchema(m: SchemaMessages, passwordSet: boolean) {
       SYSTEM_PROMPT_USER_TEMPLATE: z.string(),
       REJECTED_RULES: z.string(),
       ACCOUNT_CONCURRENCY: positive,
+      MAX_ACCOUNT_SWITCHES: z
+        .number({ error: m.errSwitches })
+        .int(m.errSwitches)
+        .min(0, m.errSwitches),
       ROUTING_STRATEGY: z.enum(['round-robin', 'fill-first']),
       PREFER_LOWER_TIER_MODELS: z.array(z.string()),
       REQUEST_TIMEOUT: z.string().trim().regex(goDuration, m.errDuration),
       FIRST_EVENT_HEDGE: z.string().regex(/^(off|auto|[1-9]\d*)$/, m.errHedge),
       FIRST_EVENT_HEDGE_MODELS: z.array(z.string()),
+      FIRST_EVENT_TIMEOUT: z.string().regex(/^(off|[1-9]\d*)$/, m.errHedge),
+      MAX_QUOTA_SWITCHES: z.string().regex(/^(off|\d+)$/, m.errSwitches),
+      ACCOUNT_SWITCH_INTERVAL: z.string().regex(/^(off|[1-9]\d*)$/, m.errHedge),
       NONSTREAM_KEEPALIVE: z.boolean(),
       FAKE_STREAM: z.boolean(),
       QUOTA_REFRESH_INTERVAL: z
@@ -144,6 +154,8 @@ export function toForm(settings: Settings): SettingsForm {
     LISTEN: v('LISTEN'),
     AUTH_DIR: v('AUTH_DIR'),
     RUNTIME_DIR: v('RUNTIME_DIR'),
+    HIDE_DOCK_ICON: bool('HIDE_DOCK_ICON'),
+    CLIENT_VERSION: (v('CLIENT_VERSION') || '2.39.0') as SettingsForm['CLIENT_VERSION'],
     MEDIA_OUTPUT: v('MEDIA_OUTPUT') as SettingsForm['MEDIA_OUTPUT'],
     MEDIA_BASE_URL: v('MEDIA_BASE_URL'),
     PROXY: list('PROXY').join('\n'),
@@ -152,11 +164,15 @@ export function toForm(settings: Settings): SettingsForm {
     SYSTEM_PROMPT_USER_TEMPLATE: v('SYSTEM_PROMPT_USER_TEMPLATE'),
     REJECTED_RULES: v('REJECTED_RULES'),
     ACCOUNT_CONCURRENCY: num('ACCOUNT_CONCURRENCY'),
+    MAX_ACCOUNT_SWITCHES: num('MAX_ACCOUNT_SWITCHES'),
     ROUTING_STRATEGY: v('ROUTING_STRATEGY') as SettingsForm['ROUTING_STRATEGY'],
     PREFER_LOWER_TIER_MODELS: list('PREFER_LOWER_TIER_MODELS'),
     REQUEST_TIMEOUT: v('REQUEST_TIMEOUT'),
     FIRST_EVENT_HEDGE: v('FIRST_EVENT_HEDGE'),
     FIRST_EVENT_HEDGE_MODELS: list('FIRST_EVENT_HEDGE_MODELS'),
+    FIRST_EVENT_TIMEOUT: v('FIRST_EVENT_TIMEOUT'),
+    MAX_QUOTA_SWITCHES: v('MAX_QUOTA_SWITCHES'),
+    ACCOUNT_SWITCH_INTERVAL: v('ACCOUNT_SWITCH_INTERVAL'),
     NONSTREAM_KEEPALIVE: bool('NONSTREAM_KEEPALIVE'),
     FAKE_STREAM: bool('FAKE_STREAM'),
     QUOTA_REFRESH_INTERVAL: v('QUOTA_REFRESH_INTERVAL'),

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/gzip"
 
@@ -22,8 +23,14 @@ import (
 	"github.com/Mag1cFall/Antigravity2API/internal/sqlitedb"
 )
 
-// Retention 是请求记录、汇总、额度快照与日志的保留时长
+// Retention 是请求记录、汇总与正文的保留时长
 const Retention = 90 * 24 * time.Hour
+
+// QuotaRetention 是额度快照的保留时长，覆盖管理端 7 天趋势与 8 天同池判定
+const QuotaRetention = 9 * 24 * time.Hour
+
+// LogRetention 是已保存日志的保留时长，覆盖管理端最长 30 天查询范围
+const LogRetention = 30 * 24 * time.Hour
 
 // BodyLimit 是单个请求或响应正文保存的最大字节数
 const BodyLimit = 64 << 10
@@ -109,9 +116,11 @@ type Attempt struct {
 	// RequestBytes 是发往上游的请求正文字节数
 	RequestBytes int `json:"request_bytes,omitempty"`
 	// Usage 是被丢弃的尝试（重新生成或换账户前）中上游已给出的用量，计入记录的用量汇总
-	Usage    *antigravity.Usage `json:"usage,omitempty"`
-	Request  []byte             `json:"-"`
-	Response []byte             `json:"-"`
+	Usage        *antigravity.Usage `json:"usage,omitempty"`
+	Request      []byte             `json:"-"`
+	RequestSize  int64              `json:"-"`
+	Response     []byte             `json:"-"`
+	ResponseSize int64              `json:"-"`
 }
 
 // Row 是一条请求记录，Time 为完成时间，进行中的请求为开始时间
@@ -170,11 +179,45 @@ type Body struct {
 	ResponseSize int64  `json:"response_size"`
 }
 
+// TrimBody 返回最多 BodyLimit 字节的正文，当 total 大于截断长度时去掉末尾不完整的 UTF-8 序列，不产生 U+FFFD
+func TrimBody(data []byte, total int64) string {
+	if len(data) > BodyLimit {
+		data = data[:BodyLimit]
+	}
+	text := string(data)
+	if total > int64(len(text)) {
+		text = trimIncompleteUTF8(text)
+	}
+	return text
+}
+
+// trimIncompleteUTF8 截断字节前缀时去掉末尾不完整的 UTF-8 多字节序列
+func trimIncompleteUTF8(text string) string {
+	end := len(text)
+	for cut := 1; cut < utf8.UTFMax && cut <= end; cut++ {
+		start := end - cut
+		if utf8.RuneStart(text[start]) {
+			if utf8.FullRuneInString(text[start:end]) {
+				return text
+			}
+			return text[:start]
+		}
+	}
+	return text
+}
+
 // NewBody 截断请求与响应正文并记录原始字节数
 func NewBody(request, response []byte) Body {
+	return NewSizedBody(request, int64(len(request)), response, int64(len(response)))
+}
+
+// NewSizedBody 按原始字节数截断已预先裁剪的请求与响应正文并保留原始大小，截断处裁剪不完整的 UTF-8 序列
+func NewSizedBody(request []byte, requestSize int64, response []byte, responseSize int64) Body {
+	reqSize := max(requestSize, int64(len(request)))
+	respSize := max(responseSize, int64(len(response)))
 	return Body{
-		Request: string(request[:min(len(request), BodyLimit)]), RequestSize: int64(len(request)),
-		Response: string(response[:min(len(response), BodyLimit)]), ResponseSize: int64(len(response)),
+		Request: TrimBody(request, reqSize), RequestSize: reqSize,
+		Response: TrimBody(response, respSize), ResponseSize: respSize,
 	}
 }
 
@@ -493,8 +536,11 @@ func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 	return err
 }
 
-// gzipWriters 复用正文的 gzip 压缩器
-var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
+// gzipWriters 复用正文的无状态 gzip 压缩器，避免每个写入器常驻压缩字典缓冲
+var gzipWriters = sync.Pool{New: func() any {
+	writer, _ := gzip.NewWriterLevel(nil, gzip.StatelessCompression)
+	return writer
+}}
 
 // compress 以 gzip 压缩一段正文
 func compress(text string) []byte {
@@ -517,20 +563,30 @@ func decompress(data []byte) (string, error) {
 	return string(text), err
 }
 
-// prune 删除超过保留期的数据并把空闲页交还文件系统，记录与汇总都从截止时间所在本地日的起点开始保留，使三层数据覆盖同一范围
+// prune 删除超过保留期的数据并把空闲页交还文件系统：请求记录与汇总按 Retention，额度快照按 QuotaRetention，已保存日志按 LogRetention，均从截止时间所在本地日的起点起算
 func (store *Store) prune() {
-	day, _ := localDay(time.Now().Add(-Retention).UnixMilli())
+	now := time.Now()
+	day, _ := localDay(now.Add(-Retention).UnixMilli())
 	hour := day / hourMS * hourMS
+	quotaCutoff, _ := localDay(now.Add(-QuotaRetention).UnixMilli())
+	logCutoff, _ := localDay(now.Add(-LogRetention).UnixMilli())
 	var errs []error
-	for _, statement := range []string{
-		`DELETE FROM requests WHERE time < ?`, `DELETE FROM hours WHERE start < ?`, `DELETE FROM request_bodies WHERE time < ?`,
-		`DELETE FROM upstream_bodies WHERE time < ?`, `DELETE FROM quota_snapshots WHERE time < ?`, `DELETE FROM logs WHERE time < ?`,
+	for _, item := range []struct {
+		statement string
+		cutoff    int64
+	}{
+		{`DELETE FROM requests WHERE time < ?`, hour},
+		{`DELETE FROM hours WHERE start < ?`, hour},
+		{`DELETE FROM request_bodies WHERE time < ?`, hour},
+		{`DELETE FROM upstream_bodies WHERE time < ?`, hour},
+		{`DELETE FROM quota_snapshots WHERE time < ?`, quotaCutoff},
+		{`DELETE FROM logs WHERE time < ?`, logCutoff},
+		{`DELETE FROM days WHERE start < ?`, day},
 	} {
-		_, err := store.db.Exec(statement, hour)
+		_, err := store.db.Exec(item.statement, item.cutoff)
 		errs = append(errs, err)
 	}
-	_, err := store.db.Exec(`DELETE FROM days WHERE start < ?`, day)
-	if err := errors.Join(append(errs, err, sqlitedb.Reclaim(context.Background(), store.db))...); err != nil {
+	if err := errors.Join(append(errs, sqlitedb.Reclaim(context.Background(), store.db))...); err != nil {
 		slog.Error("请求账本清理失败 | 错误="+err.Error(), "source", "service")
 	}
 }

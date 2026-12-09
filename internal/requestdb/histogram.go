@@ -76,7 +76,12 @@ func (values counts) encode() []byte {
 
 // decodeCounts 解析 encode 生成的分布
 func decodeCounts(data []byte) (counts, error) {
-	values := make(counts, 0, len(data)/2)
+	return decodeCountsInto(make(counts, 0, len(data)/2), data)
+}
+
+// decodeCountsInto 复用 dst 底层数组解析 encode 生成的分布
+func decodeCountsInto(dst counts, data []byte) (counts, error) {
+	values := dst[:0]
 	bucket := int32(0)
 	for len(data) > 0 {
 		delta, size := binary.Uvarint(data)
@@ -120,26 +125,34 @@ func (distribution *dense) add(values counts) {
 	}
 }
 
-// quantiles 按最近秩法返回各分位数的代表值，分布为空时返回 0
-func (distribution *dense) quantiles(fractions ...float64) []float64 {
-	result := make([]float64, len(fractions))
+// quantiles3 单遍计算 P50、P95、P99 三个分位数的代表值，分布为空时全为 0
+func (distribution *dense) quantiles3() (p50, p95, p99 float64) {
 	total := int64(0)
 	for _, count := range distribution.counts {
 		total += count
 	}
 	if total == 0 {
-		return result
+		return 0, 0, 0
 	}
-	for index, fraction := range fractions {
-		rank := max(int64(math.Ceil(fraction*float64(total))), 1)
-		seen := int64(0)
-		for offset, count := range distribution.counts {
-			seen += count
-			if seen >= rank {
-				result[index] = histogramValue(distribution.low + int32(offset))
-				break
-			}
+	r50 := max(int64(math.Ceil(0.5*float64(total))), 1)
+	r95 := max(int64(math.Ceil(0.95*float64(total))), 1)
+	r99 := max(int64(math.Ceil(0.99*float64(total))), 1)
+	seen := int64(0)
+	var got50, got95 bool
+	for offset, count := range distribution.counts {
+		seen += count
+		if !got50 && seen >= r50 {
+			p50 = histogramValue(distribution.low + int32(offset))
+			got50 = true
+		}
+		if !got95 && seen >= r95 {
+			p95 = histogramValue(distribution.low + int32(offset))
+			got95 = true
+		}
+		if seen >= r99 {
+			p99 = histogramValue(distribution.low + int32(offset))
+			break
 		}
 	}
-	return result
+	return p50, p95, p99
 }

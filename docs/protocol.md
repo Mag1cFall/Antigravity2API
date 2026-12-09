@@ -276,7 +276,7 @@ client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.
 
 ### token 刷新
 
-`NewTokenSource(token, method, provider, proxy, save)` 以 `oauth2.ReuseTokenSourceWithExpiry` 包装 OAuth 客户端的 `TokenSource`，提前量为 300 秒；`method` 与 `provider` 为账户的 `auth_method` 与 `wif_provider`，客户端的选择与官方客户端的 `getOAuthConfig` 相同：
+`NewTokenSource(token, method, provider, proxy, save)` 以 OAuth 客户端的 `TokenSource` 刷新 access token，提前量为 300 秒；`method` 与 `provider` 为账户的 `auth_method` 与 `wif_provider`，客户端的选择与官方客户端的 `getOAuthConfig` 相同：
 
 | 账户 | 客户端 | token 端点 | 刷新表单 |
 | --- | --- | --- | --- |
@@ -289,8 +289,9 @@ client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.
 - 时机：access token 剩余有效期不足 300 秒后的下一次上游请求前刷新，与官方客户端相同
 - 写回：得到的 access token 与上一次不同时调用 `save` 写回 `token.json`，`save` 出错时本次请求失败
 - 传输：刷新请求经账户代理与 `http1Transport`（HTTP/1.1，含无响应重试）发出
+- 并发：同一时刻需要刷新的上游请求共用一次刷新；某个请求取消时它立即返回，其余请求继续等这次刷新，最后一个等待的请求取消时刷新请求随之中止
 - 401：上游返回 401 时 `Expire` 丢弃当前 access token，下一次请求用 refresh token 换新
-- 冷启动：access token 已到刷新时机时，tokeninfo 与第一次 `loadCodeAssist` 各以 `Refresh` 不经缓存刷新一次，两者用各自得到的 token；tokeninfo 结束后再 `Refresh` 一次，此后的请求都用这次的 token；每次 `Refresh` 都写回 `token.json`
+- 冷启动：access token 已到刷新时机时经 `TokenContext` 刷新一次并写回 `token.json`，之后全部伴随请求复用该 token
 
 ### 账户初始化
 
@@ -416,7 +417,7 @@ userinfo 与 `fetchUserInfo` 响应：
 | `loadCodeAssist`、`fetchAvailableModels` | 第 6、12、18… 轮实验轮询（刷新轮） | 目录更新调度；个人账户且 `shadow-call-aicode-fetch-licenses` 开启、`use-aicode-fetch-licenses` 关闭时在 `loadCodeAssist` 结束后 10–60 ms 发 `fetchLicenses` |
 | `GET https://aicode.googleapis.com/v1alpha:fetchLicenses` | 登录序列 `fetchConfig` 结束 30–50 ms 后、冷启动 `loadCodeAssist ③` 与 `fetchConfig` 均结束 10–60 ms 后、刷新轮 `loadCodeAssist` 结束 10–60 ms 后 | 仅个人账户且 `shadow-call-aicode-fetch-licenses` 为 true、`use-aicode-fetch-licenses` 为 false 时发出，结束后记 `fetch_licenses_aicode_shadow_diff` |
 | `fetchUserInfo` | 冷启动的界面加载后每 300 s，见「clearcut 事件」 | 上一次结束已满 300 s 时才发 |
-| userinfo、头像 | 冷启动的 userinfo 发出 601.38–601.60 s 后，一次 | 同时按上一行发 `fetchUserInfo` |
+| userinfo、头像 | 冷启动的 userinfo 发出 601.38–601.60 s 后起每 600 s | 同时按上一行发 `fetchUserInfo` |
 | `writeTrajectoryAcls` | 新会话的首个生成请求之前 | `{"trajectoryId":"<TRAJECTORY_ID>"}` |
 | `streamGenerateContent`，`requestType: checkpoint` | 新会话，见下方新会话表 | 以目录 `mqueryModelIds` 的模型生成标题，见「标题请求」 |
 | 插件市场目录 `GET` | 冷启动 `fetchConfig` 结束后 40–250 ms、登录序列读完目录后 32–112 ms 各预热一次；初始化未预热时在虚拟进程首次生成前读取一次 | 见「插件市场目录」 |
@@ -606,7 +607,11 @@ clearcut 事件（日志源 2747）按官方关闭遥测后的 Hub 放入上报�
 
 - 最近一次 `fetchConfig` 失败时不对照：aicode 的开关与实验 ID 为空，各计数为 0，没有 `diffs_json`，另有参数 `aicode_error`。上游返回非 2xx 时 `aicode_error` 为 `failed to make AI Code FetchConfig request: "<状态码> <状态文本>", body: "<上游正文>"`，两处引号内按 Go `%q` 转义；连接失败时为 `failed to make AI Code FetchConfig request: ` 加错误文本；整串超过 512 字节时截为前 512 字节加 `...(len=<字节数>)`
 
-`fetch_licenses_aicode_shadow_diff` 对照最近一次 `loadCodeAssist` 套餐（优先 `paidTier`，否则 `currentTier`）与 `fetchLicenses` 首条非 `free-tier` 许可证（全为 `free-tier` 时取第一条）的 6 个字段（`user_tier`、`tier_display_name`、`tier_description`、`upgrade_subscription_text`、`upgrade_subscription_uri`、`upgrade_button_text`）。参数含公共参数、`ccpa_endpoint`、`aicode_endpoint`（`https://aicode.googleapis.com/v1alpha:fetchLicenses`）、`ccpa_latency_ms`、`aicode_latency_ms`、`ccpa_user_tier`、`aicode_user_tier`、`aicode_licenses_count`、`matching_count`、`diff_count`、`diffs_json`（无差异时为 `{}`，有差异时为 `{<字段>:{"ccpa":...,"aicode":...}}`，值超 64 字节截断，URL 的 `email` 查询参数及递归 `continue` 中的 `email` 替换为 `[REDACTED]`）；`loadCodeAssist` 含 `ineligibleTiers` 时附首项的 `ccpa_ineligible_tier_id`、`ccpa_ineligible_reason_code` 与 `ccpa_ineligible_reason_message`；`fetchLicenses` 失败时无 `diffs_json`、`aicode_user_tier` 与 `aicode_licenses_count`，改为 `aicode_error`（格式同上，`FetchLicenses`）、上游 ErrorInfo 的 `aicode_error_reason` 与 `aicode_detected_location`。
+`fetch_licenses_aicode_shadow_diff` 对照最近一次 `loadCodeAssist` 套餐（优先 `paidTier`，否则 `currentTier`）与 `fetchLicenses` 首条非 `free-tier` 许可证（全为 `free-tier` 时取第一条）的 6 个字段（`user_tier`、`tier_display_name`、`tier_description`、`upgrade_subscription_text`、`upgrade_subscription_uri`、`upgrade_button_text`）。
+
+参数含公共参数、`ccpa_endpoint`、`aicode_endpoint`（`https://aicode.googleapis.com/v1alpha:fetchLicenses`）、`ccpa_latency_ms`、`aicode_latency_ms`、`ccpa_user_tier`、`aicode_user_tier`、`aicode_licenses_count`、`matching_count`、`diff_count`、`diffs_json`（无差异时为 `{}`，有差异时为 `{<字段>:{"ccpa":...,"aicode":...}}`，值超 64 字节截断，URL 的 `email` 查询参数及递归 `continue` 中的 `email` 替换为 `[REDACTED]`）。
+
+`loadCodeAssist` 含 `ineligibleTiers` 时附首项的 `ccpa_ineligible_tier_id`、`ccpa_ineligible_reason_code` 与 `ccpa_ineligible_reason_message`；`fetchLicenses` 失败时无 `diffs_json`、`aicode_user_tier` 与 `aicode_licenses_count`，改为 `aicode_error`（格式同上，`FetchLicenses`）、上游 ErrorInfo 的 `aicode_error_reason` 与 `aicode_detected_location`。
 
 界面加载在启动事件之后开始，每行在上一行之后等待所列间隔（毫秒，均匀分布）。前四行按 5:1:3 取三种先后之一，第一种为：
 
@@ -975,7 +980,10 @@ clearcut 事件（日志源 2747）按官方关闭遥测后的 Hub 放入上报�
 | `providers` | 枚举名到整数 | APIProvider 枚举 |
 
 - Base64 为标准字母表带填充；按族索引的 7 个映射（`cascade`、`override`、`resolution`、`promptSections`、`tools`、`toolTokens`、`sections`）均包含 9 个键：`gemini`、`claude`、`gpt`、`argon`、`carbon`、`hydrogen`、`neon`、`orchestrator`、`orchestrator-neon`
-- `experiments` 为 37 个：`convenient-multi-agent-coordination`、`default_subagent_interaction_timeout_seconds`、`deprecate-ephemeral-messages`、`disable-teamwork-forced-flash-model`、`enable-agent-plugins-spec`、`enable-agent-plugins-spec-1-1`、`enable-browser-subagent-high-stakes-consent`、`enable-browser-subagent-milestone-collab`、`enable-browser-subagent-sensitive-site-ask`、`enable-browser-subagent-url-safety`、`enable-browser-subagent-webmcp`、`enable-browser-subagent-webview-script`、`enable-browser-subagent-webview-ux`、`enable-citc-top-level-write-guard`、`enable-citc-workspace-hygiene-rule`、`enable-compact-slash-command`、`enable-cost-accumulator`、`enable-generative-hooks`、`enable-help-slash-command`、`enable-iapi-tool-steps`、`enable-owl-slash-command`、`enable-permissioned-github`、`enable-programmatic-tools`、`enable-rpc-sandbox-proxy`、`enable-run-workflow-terminal-return`、`enable-subagent-dropdown-models`、`enable-teamwork-subagent`、`enable-trustedcli-config-files`、`enable-url-artifacts`、`generic-system-prompt`、`jetski-autonomous-mode`、`jetski-generative-ui`、`jetski-generative-ui-prompt`、`jetski-unified-customizations-panel-enabled`、`native-swarm-channels-local`、`native-swarm-channels-spanner`、`native-swarm-spanner-board`
+- `experiments` 为 37 个：
+  - `enable-browser-subagent-` 开头的 7 个：`enable-browser-subagent-high-stakes-consent`、`enable-browser-subagent-milestone-collab`、`enable-browser-subagent-sensitive-site-ask`、`enable-browser-subagent-url-safety`、`enable-browser-subagent-webmcp`、`enable-browser-subagent-webview-script`、`enable-browser-subagent-webview-ux`
+  - 其余 `enable-` 开头的 18 个：`enable-agent-plugins-spec`、`enable-agent-plugins-spec-1-1`、`enable-citc-top-level-write-guard`、`enable-citc-workspace-hygiene-rule`、`enable-compact-slash-command`、`enable-cost-accumulator`、`enable-generative-hooks`、`enable-help-slash-command`、`enable-iapi-tool-steps`、`enable-owl-slash-command`、`enable-permissioned-github`、`enable-programmatic-tools`、`enable-rpc-sandbox-proxy`、`enable-run-workflow-terminal-return`、`enable-subagent-dropdown-models`、`enable-teamwork-subagent`、`enable-trustedcli-config-files`、`enable-url-artifacts`
+  - 其他 12 个：`convenient-multi-agent-coordination`、`default_subagent_interaction_timeout_seconds`、`deprecate-ephemeral-messages`、`disable-teamwork-forced-flash-model`、`generic-system-prompt`、`jetski-autonomous-mode`、`jetski-generative-ui`、`jetski-generative-ui-prompt`、`jetski-unified-customizations-panel-enabled`、`native-swarm-channels-local`、`native-swarm-channels-spanner`、`native-swarm-spanner-board`
 - `tools` 为 16 个：`read_file`、`run_command`、`list_plugin_accounts`、`manage_task`、`send_message`、`schedule`、`invoke_subagent`、`define_subagent`、`manage_subagents`、`write_file`、`edit_file`、`search_web`、`run_workflow`、`search_marketplace`、`swarm`、`ask_question`；`orchestrator` 与 `orchestrator-neon` 末尾另加 `exit_plan_mode`（共 17 个）
 - `toolTokens` 与 `tools` 同序：`gemini`、`argon`、`carbon`、`hydrogen`、`neon`、`orchestrator` 与 `orchestrator-neon` 前 16 项为 254、510、300、280、147、681、674、314、246、562、623、127、582、703、1645、314（两个 Orchestrator 族第 17 项为 220），`claude` 首项为 250、`gpt` 首项为 244，其余相同
 - `sections` 依次为 `identity`、`artifacts`、`conversation_transcript`、`guidelines`、`communication_style`、`slash_commands`、`messaging`、`subagents`、`skills`、`featured_plugins`、`user_information`；两个 Orchestrator 族在 `messaging` 之后另加 `plan_execute_protocol`（共 12 个）
@@ -2307,7 +2315,8 @@ Gemini 4 的 Carbon、Argon 与 Hydrogen 在单个流中最多输出 65536 个�
 
 - 服务以同一信封在 `request.continuationToken` 带上该令牌发起下一跳，直至以其他原因结束；`maxOutputTokens` 为各跳合计上限
 - 各跳事件顺序转发给客户端：以 `CONTINUATION` 结束的跳不单独发出 `usage`，后续各跳的 `usage` 累加此前各跳，每一跳均计入输入
-- 续接跳中几乎每个帧均带新的 `continuationToken`（第一跳仅末帧带）；某跳出现过令牌后若在无 `finishReason` 时断开（读取错误或流提前结束），服务以最近令牌按同一信封重拨，同一跳最多重拨 3 次
+- 续接跳中几乎每个帧均带新的 `continuationToken`（第一跳仅末帧带）；某跳出现过令牌后若在无 `finishReason` 时断开（读取错误或流提前结束），服务以最近令牌按同一信封重拨，同一跳最多重拨 3 次，重拨前等待 100 ms 起按次翻倍、上限 5 s 的时长中后一半内的随机值，且不短于上游给出的重试等待（同官方 2.39.0 `continuation.Orchestrator`）
+- 一次生成最多 32 跳；跳数用完仍以 `CONTINUATION` 结束，或上游以续接预算用尽拒绝续接时，服务以 `MAX_TOKENS` 结束；上游要求的重试等待超过 60 s 时不再续接，以该错误结束
 
 ### 规范事件
 
@@ -2552,9 +2561,9 @@ Error()  upstream 403 PERMISSION_DENIED: Consumer 'projects/***' (project number
 服务按状态与 ErrorInfo `reason` 处理账户并决定是否换账户（规则见 [开发文档的失败与换号](development.md#失败与换号)），按响应阶段分层处理恢复：
 
 - **流式首事件之前：** 流式响应头在首个用量以外的事件到达或开始生成满 10 秒后写出；此前的选号、换号与等待首事件阶段遇错误可直接换账户重发，失败时以 HTTP 错误状态返回
-- **收到正文/媒体前的重新生成：** 非流式请求结束前，或流式请求尚未向客户端写出正文/媒体前（即使已写出思考事件，且函数调用暂存到流结束），遇流中断、流尾 5xx、不符合工具约定的函数调用（`callError`）、函数调用后流中断、异常结束（`MALFORMED_FUNCTION_CALL`、`UNEXPECTED_TOOL_CALL`、`MALFORMED_RESPONSE`，含 Gemini 入口）或无内容的 `STOP` 时，优先换账户从头重新生成（最多 3 次）；已向客户端转发思考时先发出 `restart` 事件。进入第 3 次（最后一次）重新生成时，非 `strict` 函数的顶层 `required` 参数不再核对（见「生成参数」的本地校验规则）
+- **收到正文/媒体前的重新生成：** 非流式请求结束前，或流式请求尚未向客户端写出正文/媒体前（即使已写出思考事件，Chat 入口已写出的 `reasoning_content` 除外；函数调用暂存到流结束），遇流中断、流尾 5xx、不符合工具约定的函数调用（`callError`）、函数调用后流中断、异常结束（`MALFORMED_FUNCTION_CALL`、`UNEXPECTED_TOOL_CALL`、`MALFORMED_RESPONSE`，含 Gemini 入口）或无内容的 `STOP` 时，优先换账户从头重新生成（最多 3 次）；已向客户端转发思考时先发出 `restart` 事件。进入第 3 次（最后一次）重新生成时，非 `strict` 函数的顶层 `required` 参数不再核对（见「生成参数」的本地校验规则）
 - **备用请求（hedge）胜出与接管：** 备用请求在首事件竞速中胜出，或先返回首事件的一方在输出内容前遇可重试错误或 `ContentPolicyError` 而由另一方接管时，请求账本同步更新为胜出/接管尝试的上游模型、额度组、请求类型、会话 ID、步序与账户；已向客户端转发思考时先发出 `restart` 事件
-- **已输出正文后的续写：** 流式请求已向客户端输出正文且无函数调用时，遇流中断、流尾 5xx 或上述异常结束（Gemini 入口在续写阶段原样输出异常 `finishReason`，仅对流中断续写），先以已转发正文作为末尾 assistant 轮（见「末尾 assistant 轮」）优先换空闲账户续写，最多 3 次，续写输出接在已转发正文之后，用量为各次之和；Gemini 4 续写段在流中出现过 `continuationToken` 后中断时，按「长解码续接」以最近令牌重拨
+- **已输出内容后的错误：** 流式请求已向客户端写出正文、媒体或 Chat 入口的 `reasoning_content` 后，遇流中断、流尾 5xx 或上述异常结束（Gemini 入口除外）时不重新生成、不以已输出内容续写，以写明原因的流内错误结束，由客户端按自己的策略重试；Gemini 4 的流在出现过 `continuationToken` 后中断时，先按「长解码续接」以最近令牌重拨
 - **其余流内错误：** 客户端已收到事件且不适用上述恢复路径时，仅处理账户状态并以协议 `error` 事件结束输出
 
 ## 6. API 投影
@@ -2656,7 +2665,7 @@ Chat 与 Anthropic 的 Markdown 图片地址由 `MEDIA_OUTPUT` 决定：`inline`
 | 情形 | 状态码 | 请求账本内部消息 / 客户端消息 |
 | --- | --- | --- |
 | 只在未就绪账户的目录中 | 503 | 账本：首行 `模型 <名称> 所在的账户尚未就绪`，其后每行 `<账户>: <原因>`；客户端：英文状态统计（见「输出同形」） |
-| 都不存在 | 404 | `模型 <名称> 不在账户目录中`（客户端按英文写出） |
+| 都不存在 | 404 | `模型 <名称> 不在账户目录中`（客户端按英文写出）；模型名第一次出现时返回前重读一次各就绪账户的目录再判定，同一模型名之后不再重读 |
 | 括号后缀无法识别 | 400 | `模型名后缀 (<文字>) 不是思考档位（none、minimal、low、medium、high、xhigh、max、auto）或思考预算` |
 
 - `<名称>` 为按 `MODEL_MAPPING` 替换后的名称；未就绪账户按添加时间排列，原因为失败原因（文案见开发文档“账户状态”）或 `初始化中`
@@ -2724,6 +2733,7 @@ Chat 与 Anthropic 的 Markdown 图片地址由 `MEDIA_OUTPUT` 决定：`inline`
 | Chat 思考配置 | extra_body.google.thinking_config | 本地 | 等级与预算选档位，include_thoughts 为可见性 |
 | 末尾 assistant 轮 | 各协议历史 | 改写 | Gemini、Claude 族换成续写前缀 |
 | 只有系统提示 | 各协议 | 改写 | 系统提示作为 user 轮 |
+| 以函数调用开头的历史 | 各协议历史 | 改写 | 前面补一个 user 轮 |
 | 对话中的 system、developer | 各协议历史 | 改写 | 放进下一个 user 消息 |
 | 对话中的工具增删 | Anthropic system、user、assistant 消息的 tool_addition、tool_removal | 改写 | 增删声明的函数 |
 | 系统提示中的媒体 | Chat、Responses、Gemini | 改写 | 移到首个 user 消息 |
@@ -2738,6 +2748,7 @@ Chat 与 Anthropic 的 Markdown 图片地址由 `MEDIA_OUTPUT` 决定：`inline`
 | reasoning 项的落点 | Responses 输入项 | 改写 | 见「API 投影」回传表下 |
 | 缺签名的函数调用 | 各协议历史 | 改写 | 按会话补回签名，Gemini 族仍缺时首个调用补占位签名 |
 | 其他模型的签名与无效签名 | 各协议历史 | 改写 | 发往 Gemini 族时去掉 |
+| Claude 不接受的图片类型 | 消息、文件引用与工具结果中的图片 | 改写 | 发往 Claude 族时 `image/jpg` 写成 `image/jpeg`，BMP 转为 PNG |
 | 超过 Claude 上限的图片 | 消息与工具结果中的图片 | 改写 | 发往 Claude 族时单边超 8000 px 的图片等比缩为 8000 px JPEG（质量 85） |
 | Claude 不接受的函数调用 ID | 各协议历史 | 改写 | 不匹配 `^[a-zA-Z0-9_-]{1,64}$` 或重复的 ID 连同结果改写为合法唯一 ID |
 | truncation auto | Responses | 本地 | 超限时删最早轮次重试 |
@@ -2851,6 +2862,7 @@ Chat 与 Anthropic 的 Markdown 图片地址由 `MEDIA_OUTPUT` 决定：`inline`
 - 停止序列：命中时正文截到序列之前，以 `STOP_SEQUENCE` 结束并关闭上游，结束事件带命中的序列；上游尚未给出用量时（GPT-OSS 只在流末尾给出）丢弃其后的输出，读到用量后随用量结束
 - 末尾 assistant 轮：Gemini 与 Claude 族把末尾连续 assistant 轮的正文放进系统指令中 `<assistant_prefix>` 标签内的续写前缀，并从 contents 中去掉；GPT-OSS 族原样以 model 轮结尾
 - 只有系统提示：上一步之后 contents 为空时，客户端系统提示 C（含上一步接在其后的续写前缀指令）成为唯一一条 user 消息的 text part，系统指令中的 C 为空；这条 user 轮按档位的 user 模板包装。C 也为空时返回 400 `request has no messages`
+- 以函数调用开头的历史：上一步之后第一条为带函数调用的 assistant 轮时（客户端裁剪历史后常见），在最前面补一条 text 为 `Continue.` 的 user 轮；上游对以函数调用轮开头的对话返回 400 `Please ensure that function call turn comes immediately after a user turn or after a function response turn.`
 - 系统提示中的媒体：按原顺序放在第一条 user 消息 parts 的开头；没有 user 消息时组成一条新的 user 消息，排在最前
 - 图片输入：消息、文件引用与工具结果中 MIME 以 `image/` 开头的 part 在目录条目的 `supportsImages` 为假时返回 400 `model <ID> does not support image input`；视频、音频与 PDF 按「媒体输入」直接发往上游，由上游决定是否接受
 - **对话中的 system、developer：**
@@ -2884,7 +2896,7 @@ How far is it?
   - `clear_thinking_20251015`：`keep` 为 `all`（缺省）或 `{"type":"thinking_turns","value":N}`，去掉最近 N 个 assistant 思考轮之前的 thinking 与 redacted_thinking 块
   - `clear_tool_uses_20250919`：`trigger`（`input_tokens` 或 `tool_uses`，缺省 100000 输入 token）超过时，保留最近 `keep.value`（缺省 3）个工具调用，更早的结果换成固定的已清理文本，`exclude_tools` 中的工具不清理，`clear_tool_inputs` 为 true 或工具名列表时同时清空调用的 `input`；清理的输入 token 未达到 `clear_at_least` 时不改写
   - `compact_20260112`：
-    - 触发与摘要：本地计数超过 `trigger.value`（缺省 150000）时，以全部历史接 `instructions`（缺省为固定摘要提示词）请求摘要，剥去外层 `<summary>...</summary>` 后按 Responses compaction 摘要模板替换全部历史
+    - 触发与摘要：本地计数超过 `trigger.value`（缺省 150000）时，以全部历史接 `instructions`（缺省为固定摘要提示词）请求摘要（不带请求的结构化输出、输出上限与停止序列），剥去外层 `<summary>...</summary>` 后按 Responses compaction 摘要模板替换全部历史
     - 输出与回放：响应以 `compaction` 块开头（固定带 `"encrypted_content": null`，流式为 index 0 块与一个 `compaction_delta`）；历史回放遇 `compaction` 块时丢弃最后一个 `compaction` 块之前的全部内容，以其摘要套用摘要模板作为首条 user 消息
     - `usage.iterations` 与暂停：请求带 `compact_20260112` 时响应始终带 `usage.iterations`（未触发压缩仅含 `message`，触发时含 `compaction` 与 `message`）；`pause_after_compaction` 为 true 时只返回 `compaction` 块、`usage.iterations` 仅含 `compaction` 且 `stop_reason` 为 `compaction`
 - Responses `context_management` 压缩：见下方「Responses 压缩」
@@ -3224,7 +3236,7 @@ Gemini 缺 key    {"error":{"code":403,"message":"Method doesn't allow unregiste
   - 单候选：各对象带所在上游事件的累计用量，内容到达即写出；来自带 `finishReason` 的上游 candidate 的最后一个内容对象同时带 `finishReason`、`finishMessage`、`groundingMetadata`、`citationMetadata` 与最终用量（结束帧无内容时另写空 `parts` 结束对象）
   - 多候选：最后一个对象的每个候选为空 `parts`、`finishReason`、`finishMessage`、`groundingMetadata` 与 `citationMetadata`，并带各候选用量之和
   - 非 `alt=sse` 格式：响应为 `application/json; charset=UTF-8` 并带 `X-Accel-Buffering: no`，以 `[` 开头，对象间以 `\r\n,\r\n` 分隔，以 `\r\n]` 结尾（无对象为 `[]`）
-  - 流内错误：`alt=sse` 为一行不带 `data: ` 前缀的 `{"error":{"code","message","status"}}` 加换行；非 `alt=sse` 为数组中的一个对象
+  - 流内错误：`alt=sse` 为一个 `data: {"error":{"code","message","status"}}` 帧，`X-Goog-Api-Client` 或 `User-Agent` 为 JS `@google/genai` 3.2 以下（`google-genai-sdk/<版本> gl-node/`）时为一行不带 `data: ` 前缀的同一对象加换行；非 `alt=sse` 为数组中的一个对象
 
 一次回答 `OK` 的流式输出如下，JSON 对象的键按官方字段顺序写出，ID 与时间随请求变化。Chat：
 
@@ -3350,7 +3362,7 @@ data: {"candidates":[{"content":{"parts":[{"text":"OK"}],"role":"model"},"finish
 - 图片尺寸按 PNG、JPEG、GIF、WebP 文件头读取；PDF 页数为 `/Type /Page` 页对象个数（未找到按 1 页）
 - **前缀校准（Gemini 与 Claude 族）：** 会话记录保存最近一次成功生成的模型、规范消息条数 L、该处链摘要、上游 contents 条数 C 与上游 `promptTokenCount` T（扣除接在末尾 user 轮上的结构化输出指令）。计数请求的摘要链在第 L 项与之相同、系统提示、工具声明与被拒绝句规则摘要（`prompt.RejectedDigest()`）及模型均相同时（多个符合取 L 最大者），结果为 T 加信封中第 C 条之后 contents 的计数；否则计整个信封。GPT-OSS 族始终计整个信封
 - **思考签名（Gemini 族）：** 上游把上一次回答的思考签名按该次 `thoughtsTokenCount` 加 2 计入下一次输入。前缀校准时会话记录另存上一次的 `thoughtsTokenCount` R，第 C 条为带签名的 model 轮时该签名按 `R + 2` 计；其余签名中，占位签名与字符数不超过 150 的计 0，否则按 `(字符数 − 150) / 5.5` 四舍五入估算；Claude 与 GPT-OSS 族不计签名
-- **计数请求的模型与档案：** 计数请求与生成请求一样解析模型（无就绪账户返回 503，见「模型 ID 与思考档位」）；不指定账户时，系统提示按 `added_at` 最早（相同时按账户 ID）的就绪账户的设备档案、推荐插件目录正文（未就绪时先等待首次读取）与布尔实验开关组装；会话不存在时 `cascade_id` 与 `trajectory_id` 为全零 UUID，不写会话记录
+- **计数请求的模型与档案：** 计数请求与生成请求一样解析模型（无就绪账户返回 503，见「模型 ID 与思考档位」）；指定账户与 API key 绑定账户的规则与生成请求相同（见「指定账户」）；系统提示按请求能使用的账户中 `added_at` 最早（相同时按账户 ID）的就绪账户的设备档案、推荐插件目录正文（未就绪时先等待首次读取）与布尔实验开关组装；会话不存在时 `cascade_id` 与 `trajectory_id` 为全零 UUID，不写会话记录
 
 | 计数端点 | 请求体 | 响应 |
 | --- | --- | --- |
@@ -3392,7 +3404,7 @@ Gemini Live API 的 WebSocket 会话，鉴权与其他 Gemini 接口相同（`ke
 | 转写条目（`proactive-observer-v10`） | `BidiGenerateContent` 透传 | `realtimeInput`（`mediaChunks` 按 MIME 转为 `audio`/`video`）、`clientContent`、`toolResponse` | 文本（`AUDIO` 由上游拒绝） |
 | Agent 模型 | 语音模式 `StreamVoice`（计划模型为该模型） | 16 位 PCM（`realtimeInput.audio` 或 `mediaChunks`，`rate` 默认 16000，其他采样率重采样为 16 kHz）、`toolResponse` | 24 kHz PCM 语音 |
 
-- **转写会话：** 客户端消息按内嵌描述符编码逐条转发，服务端消息解码为 JSON 返回并去掉临时转写 `serverContent.undecidedInputTranscription`；上游不存在的字段（如 `generationConfig.speechConfig`）以 1007 关闭并写明字段；输入用量按音频时长每秒 25 token、输出按 `strings.Fields` 词数估算记入请求记录
+- **转写会话：** 客户端消息按内嵌描述符编码逐条转发，服务端消息解码为 JSON 返回并去掉临时转写 `serverContent.undecidedInputTranscription`；上游不存在的字段（如 `generationConfig.speechConfig`）以 1007 关闭并写明字段；输入用量按音频时长每秒 25 token、输出为全部转写正文拼接后的本地计数（与转写接口相同）记入请求记录
 - **语音会话：** 音色取 `generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName`（缺省 Fola），`speechConfig.languageCode` 为识别语言提示；上游进入聆听状态后返回 `setupComplete`；客户端音频每 40 ms 发送一帧，无音频时补静音
 - **语音会话服务端消息：** 语音为 `serverContent.modelTurn.parts[].inlineData`（`audio/pcm;rate=24000`）；setup 带 `outputAudioTranscription` 时输出 `serverContent.outputTranscription`，带 `inputAudioTranscription` 时输出用户最终识别 `serverContent.inputTranscription`；用户插话为 `serverContent.interrupted: true`；一段语音后 1.5 秒无新语音依次返回 `generationComplete` 与 `turnComplete`
 - **语音智能体回合：** 语音模式交给智能体的请求固定在打开语音流的同一账户上以会话模型按 setup 的 `systemInstruction`、`tools` 与生成参数回答；文字与语音片段作为用户回合接在历史后；函数调用以 `toolCall.functionCalls`（`id`、`name`、`args`）发给客户端，待收到全部 `toolResponse.functionResponses` 后继续，最终回复交给语音朗读；每次回答计为一次生成记录
@@ -3586,6 +3598,7 @@ Content-Type: application/json
 | 步骤 `type` | 处理 |
 | --- | --- |
 | `user_input` | `content` 为内容块，user 轮 |
+| `system_input` | `content` 的文本写成 `<system-reminder>` 文本 part 放在下一个 user 轮开头，之后没有 user 轮时作为末尾的 user 轮；`removed_tools` 按类型与名称撤下工具，`added_tools` 再加入，作用于本次请求与 `previous_interaction_id` 续接链上之后的各轮 |
 | `model_output` | `content` 为内容块，assistant 轮 |
 | `function_call` | 需要 `id`、`name` 与 `arguments`，assistant 轮 |
 | `function_result` | 需要 `call_id` 与 `result`，函数结果，构造见「contents 与工具往返编码」 |
@@ -3672,7 +3685,7 @@ data: {"event_type":"interaction.completed","interaction":{"created":"2026-10-23
    - 候选切点为 user 消息，以及一组连续模型侧条目的第一项
    - 从新到旧累计条目大小：最新的候选总是采用；之后每遇到一个候选，累计到该候选（含）不超过 20000 时采用，超过时停止；切点为最后采用的候选，没有候选时为第一个条目
    - 条目大小按 4 字节 1 token 向上取整：消息只计文本，`input_image` 计 765；其他条目计去掉 `encrypted_content` 后的 JSON
-4. 摘要：切点之前的工作区条目去掉 system 与 developer 消息后不为空时，以请求的模型、指令与工具非流式生成摘要，不允许调用工具。已有摘要时首个 user 轮为 `<previous-summary>`、旧摘要与 `</previous-summary>` 三行，并用增量提示词，否则用首次提示词；末尾追加一个 user 轮，为下方“摘要指令”填入提示词。结束原因不是 `stop` 时失败；摘要为正文去掉首尾空白。没有可摘要的条目时沿用旧摘要
+4. 摘要：切点之前的工作区条目去掉 system 与 developer 消息后不为空时，以请求的模型、指令与工具非流式生成摘要，不允许调用工具，不带请求的结构化输出、输出上限与停止序列。已有摘要时首个 user 轮为 `<previous-summary>`、旧摘要与 `</previous-summary>` 三行，并用增量提示词，否则用首次提示词；末尾追加一个 user 轮，为下方“摘要指令”填入提示词。结束原因不是 `stop` 时失败；摘要为正文去掉首尾空白。没有可摘要的条目时沿用旧摘要
 5. 输出：
    - compaction 项为 `{"id":"cmp_<响应 ID>","type":"compaction","encrypted_content":<第 2 步格式，items 为切点及之后的工作区条目>}`
    - 保留的 user 消息取自“之前保留的条目”与切点之前的工作区条目，从新到旧选取

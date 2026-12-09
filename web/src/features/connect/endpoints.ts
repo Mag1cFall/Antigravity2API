@@ -730,6 +730,11 @@ export function address(route: Route) {
   return route.path + (route.query === '?alt=sse' ? route.query : '')
 }
 
+// quotePosix 按 POSIX 单引号包裹参数值，避免 $、双引号或反引号被终端展开
+function quotePosix(value: string) {
+  return `'${value.replaceAll("'", "'\\''")}'`
+}
+
 // curl 返回一条可直接运行的 curl 请求：路径与请求体中的 {model} 换成 model，其余路径参数换成 sample，auth 为认证请求头
 export function curl(route: Route, origin: string, auth: string[], model: string) {
   const path = route.path.replace('{model}', model).replace(/\{\w+\}/, route.sample ?? '')
@@ -738,7 +743,7 @@ export function curl(route: Route, origin: string, auth: string[], model: string
       ? ''
       : ' -X ' + route.method
   const lines = [`curl${method} "${origin}${path}${route.query ?? ''}"`]
-  for (const header of [...auth, ...(route.headers ?? [])]) lines.push(`  -H "${header}"`)
+  for (const header of [...auth, ...(route.headers ?? [])]) lines.push(`  -H ${quotePosix(header)}`)
   if (route.body !== undefined) {
     const json = JSON.stringify(route.body, null, 2).replaceAll('{model}', model)
     lines.push('  -H "Content-Type: application/json"', `  -d '${json.replaceAll('\n', '\n  ')}'`)

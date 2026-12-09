@@ -1,11 +1,11 @@
-import { Dices, KeyRound, Pencil, Plus, Trash2 } from 'lucide-react'
+import { Dices, Eye, EyeOff, KeyRound, Pencil, Plus, Trash2, X } from 'lucide-react'
 import { type ReactNode, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Callout } from '@/components/ui/callout'
 import { Checkbox } from '@/components/ui/checkbox'
 import { CopyButton } from '@/components/ui/copy-button'
-import { Dialog, DialogContent, DialogTrigger } from '@/components/ui/dialog'
+import { Dialog, DialogContent, DialogTrigger, usePresence } from '@/components/ui/dialog'
 import { Field } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { SearchInput } from '@/components/ui/search-input'
@@ -24,9 +24,9 @@ function generateKey() {
   return 'sk-' + Array.from(bytes, (byte) => alphabet[byte % alphabet.length] ?? '').join('')
 }
 
-// maskKey 只显示 key 的开头与结尾
+// maskKey 以 •••• 加末 4 位脱敏显示 key
 export function maskKey(key: string) {
-  return key.length > 14 ? key.slice(0, 7) + '…' + key.slice(-4) : key
+  return key.length > 4 ? '••••' + key.slice(-4) : '••••'
 }
 
 // parseBindings 解析 API_KEY_ACCOUNTS 的 API key:账户|账户，以最后一个冒号分隔
@@ -131,7 +131,9 @@ function KeyDialog({
     useApiKeys()
   const accounts = useAccounts()
   const [open, setOpen] = useState(false)
+  const mounted = usePresence(open)
   const [value, setValue] = useState('')
+  const [tags, setTags] = useState<string[]>([])
   const [name, setName] = useState('')
   const [nameError, setNameError] = useState<string>()
   const [bound, setBound] = useState<string[]>([])
@@ -142,36 +144,92 @@ function KeyDialog({
   )
   const [error, setError] = useState<string>()
   const editing = index !== undefined
+  const pushTokens = (raw: string) => {
+    const parts = raw.split(/[,\n\r]/)
+    const tail = parts.pop() ?? ''
+    const added = parts.map((item) => item.trim()).filter(Boolean)
+    if (added.length > 0) {
+      setTags((current) => [...new Set([...current, ...added])])
+    }
+    setValue(tail)
+    setError(undefined)
+  }
   const submit = () => {
-    const key = value.trim()
-    if (!key || /[\s,]/.test(key)) {
+    if (editing) {
+      const key = value.trim()
+      if (!key || /[\s,]/.test(key)) {
+        setError(m.errKey)
+        return
+      }
+      if (keys.some((item, position) => item === key && position !== index)) {
+        setError(m.errKeyDuplicate)
+        return
+      }
+      if (/[,:]/.test(name)) {
+        setNameError(m.errKeyName)
+        return
+      }
+      const next = keys.map((item, position) => (position === index ? key : item))
+      const nextBindings = Object.fromEntries(
+        Object.entries(bindings).filter(([item]) => item !== keys[index]),
+      )
+      nextBindings[key] = bound
+      const nextNames = Object.fromEntries(
+        Object.entries(names).filter(([item]) => item !== keys[index]),
+      )
+      nextNames[key] = name.trim()
+      write(
+        next,
+        () => {
+          setOpen(false)
+          toast({ tone: 'success', title: m.keyUpdated })
+        },
+        nextBindings,
+        nextNames,
+      )
+      return
+    }
+    const pending = [
+      ...tags,
+      ...value
+        .split(/[,\n\r]/)
+        .map((item) => item.trim())
+        .filter(Boolean),
+    ]
+    if (pending.length === 0 || pending.some((item) => /[\s,]/.test(item))) {
       setError(m.errKey)
       return
     }
-    if (keys.some((item, position) => item === key && position !== index)) {
-      setError(m.errKeyDuplicate)
-      return
+    const seen = new Set(keys)
+    for (const item of pending) {
+      if (seen.has(item)) {
+        setError(m.errKeyDuplicate)
+        return
+      }
+      seen.add(item)
     }
-    if (/[,:]/.test(name)) {
+    if (pending.length === 1 && /[,:]/.test(name)) {
       setNameError(m.errKeyName)
       return
     }
-    const next = editing
-      ? keys.map((item, position) => (position === index ? key : item))
-      : [...keys, key]
-    const nextBindings = Object.fromEntries(
-      Object.entries(bindings).filter(([item]) => !editing || item !== keys[index]),
-    )
-    nextBindings[key] = bound
-    const nextNames = Object.fromEntries(
-      Object.entries(names).filter(([item]) => !editing || item !== keys[index]),
-    )
-    nextNames[key] = name.trim()
+    const next = [...keys, ...pending]
+    const nextBindings = { ...bindings }
+    const nextNames = { ...names }
+    for (const item of pending) {
+      nextBindings[item] = bound
+    }
+    if (pending.length === 1 && pending[0]) {
+      nextNames[pending[0]] = name.trim()
+    }
     write(
       next,
       () => {
+        markProgress({ endpoint: true })
         setOpen(false)
-        toast({ tone: 'success', title: editing ? m.keyUpdated : m.keyAdded })
+        toast({
+          tone: 'success',
+          title: pending.length > 1 ? fill(m.keysAdded, { count: pending.length }) : m.keyAdded,
+        })
       },
       nextBindings,
       nextNames,
@@ -183,6 +241,7 @@ function KeyDialog({
       onOpenChange={(next) => {
         if (next) {
           setValue(editing ? (keys[index] ?? '') : generateKey())
+          setTags([])
           setBound(editing ? (bindings[keys[index] ?? ''] ?? []) : [])
           setName(editing ? (names[keys[index] ?? ''] ?? '') : '')
           setQuery('')
@@ -199,128 +258,209 @@ function KeyDialog({
       ) : (
         <DialogTrigger asChild>{trigger}</DialogTrigger>
       )}
-      <DialogContent
-        title={editing ? fill(m.editKeyTitle, { index: index + 1 }) : m.addKey}
-        description={editing ? m.editKeyHint : m.addKeyHint}
-        closeLabel={app.closeDialog}
-        footer={
-          <>
-            <Button
-              onClick={() => {
-                setOpen(false)
-              }}
-            >
-              {m.cancel}
-            </Button>
-            <Button variant="primary" loading={saving} onClick={submit}>
-              {m.save}
-            </Button>
-          </>
-        }
-      >
-        <form
-          onSubmit={(event) => {
-            event.preventDefault()
-            submit()
-          }}
+      {mounted && (
+        <DialogContent
+          title={editing ? fill(m.editKeyTitle, { index: index + 1 }) : m.addKey}
+          description={editing ? m.editKeyHint : m.addKeyHint}
+          closeLabel={app.closeDialog}
+          footer={
+            <>
+              <Button
+                onClick={() => {
+                  setOpen(false)
+                }}
+              >
+                {m.cancel}
+              </Button>
+              <Button variant="primary" loading={saving} onClick={submit}>
+                {m.save}
+              </Button>
+            </>
+          }
         >
-          <Field id="api-key-value" label={m.keyValue} error={error}>
-            <div className="flex gap-2">
-              <Input
-                id="api-key-value"
-                value={value}
-                disabled={keysLocked}
-                spellCheck={false}
-                autoComplete="off"
-                data-1p-ignore
-                data-lpignore="true"
-                aria-invalid={error ? true : undefined}
-                aria-describedby={error ? 'api-key-value-error' : undefined}
-                className="font-mono"
-                onChange={(event) => {
-                  setValue(event.target.value)
-                  setError(undefined)
-                }}
-              />
-              <Tooltip label={m.regenerate}>
-                <Button
-                  size="icon"
-                  disabled={keysLocked}
-                  aria-label={m.regenerate}
-                  onClick={() => {
-                    setValue(generateKey())
-                    setError(undefined)
-                  }}
-                >
-                  <Dices size={16} aria-hidden />
-                </Button>
-              </Tooltip>
-            </div>
-          </Field>
-          <div className="mt-4">
+          <form
+            onSubmit={(event) => {
+              event.preventDefault()
+              submit()
+            }}
+          >
             <Field
-              id="api-key-name"
-              label={m.keyName}
-              description={m.keyNameHint}
-              error={nameError}
+              id="api-key-value"
+              label={m.keyValue}
+              description={!editing ? m.keyBatchHint : undefined}
+              error={error}
             >
-              <Input
-                id="api-key-name"
-                value={name}
-                disabled={namesLocked}
-                autoComplete="off"
-                data-1p-ignore
-                data-lpignore="true"
-                aria-invalid={nameError ? true : undefined}
-                aria-describedby={nameError ? 'api-key-name-error' : 'api-key-name-description'}
-                onChange={(event) => {
-                  setName(event.target.value)
-                  setNameError(undefined)
-                }}
-              />
-            </Field>
-          </div>
-          {accounts.data && accounts.data.accounts.length > 0 && (
-            <fieldset className="mt-4 flex flex-col gap-2">
-              <legend className="text-sm font-medium">{m.keyAccounts}</legend>
-              <p className="text-sm text-foreground-muted">{m.keyAccountsHint}</p>
-              <SearchInput
-                clearLabel={app.clearSearch}
-                aria-label={m.keyAccountsSearch}
-                placeholder={m.keyAccountsSearch}
-                value={query}
-                onChange={(event) => {
-                  setQuery(event.target.value)
-                }}
-              />
-              <ul className="flex max-h-[264px] flex-col overflow-y-auto rounded-md border border-border py-1">
-                {shown.length === 0 ? (
-                  <li className="px-3 py-2 text-sm text-foreground-muted">{m.keyAccountsNone}</li>
-                ) : (
-                  shown.map((account) => (
-                    <li key={account.id}>
-                      <label className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm hover:bg-hover">
-                        <Checkbox
-                          checked={bound.includes(account.id)}
-                          disabled={bindingsLocked}
-                          onCheckedChange={(checked) => {
-                            setBound((current) =>
-                              checked === true
-                                ? [...current, account.id]
-                                : current.filter((id) => id !== account.id),
-                            )
+              <div className="flex flex-col gap-2">
+                {!editing && tags.length > 0 && (
+                  <ul
+                    data-key-tags
+                    className="flex max-h-[120px] flex-wrap gap-2 overflow-y-auto rounded-md border border-border bg-muted/40 p-2"
+                  >
+                    {tags.map((tag) => (
+                      <li
+                        key={tag}
+                        className="inline-flex max-w-full items-center gap-1 rounded-sm border border-border bg-surface pr-1 pl-2 font-mono text-xs"
+                      >
+                        <span className="truncate">{tag}</span>
+                        <button
+                          type="button"
+                          aria-label={fill(m.removeKeyTag, { key: maskKey(tag) })}
+                          className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-foreground-muted hover:bg-hover hover:text-foreground"
+                          onClick={() => {
+                            setTags((current) => current.filter((item) => item !== tag))
                           }}
-                        />
-                        <span className="truncate">{account.label ?? account.id}</span>
-                      </label>
-                    </li>
-                  ))
+                        >
+                          <X size={12} aria-hidden />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
                 )}
-              </ul>
-            </fieldset>
-          )}
-        </form>
-      </DialogContent>
+                <div className="flex gap-2">
+                  <Input
+                    id="api-key-value"
+                    value={value}
+                    disabled={keysLocked}
+                    spellCheck={false}
+                    autoComplete="off"
+                    data-1p-ignore
+                    data-lpignore="true"
+                    aria-invalid={error ? true : undefined}
+                    aria-describedby={
+                      error
+                        ? 'api-key-value-error'
+                        : !editing
+                          ? 'api-key-value-description'
+                          : undefined
+                    }
+                    className="font-mono"
+                    onKeyDown={(event) => {
+                      if (
+                        !editing &&
+                        event.key === 'Backspace' &&
+                        value === '' &&
+                        tags.length > 0
+                      ) {
+                        event.preventDefault()
+                        setTags((current) => current.slice(0, -1))
+                      }
+                    }}
+                    onPaste={(event) => {
+                      if (editing) return
+                      const pasted = event.clipboardData.getData('text')
+                      if (!/[,\r\n]/.test(pasted)) return
+                      event.preventDefault()
+                      const target = event.currentTarget
+                      const start = target.selectionStart ?? value.length
+                      const end = target.selectionEnd ?? value.length
+                      const merged = value.slice(0, start) + pasted + value.slice(end)
+                      const items = merged
+                        .split(/[,\r\n]+/)
+                        .map((item) => item.trim())
+                        .filter(Boolean)
+                      if (items.length === 0) return
+                      if (tags.length === 0 && items.length === 1) {
+                        setValue(items[0] ?? '')
+                        setError(undefined)
+                        return
+                      }
+                      setTags((current) => [...new Set([...current, ...items])])
+                      setValue('')
+                      setError(undefined)
+                    }}
+                    onChange={(event) => {
+                      const next = event.target.value
+                      if (!editing && /[,\n\r]/.test(next)) {
+                        pushTokens(next)
+                        return
+                      }
+                      setValue(next)
+                      setError(undefined)
+                    }}
+                  />
+                  <Tooltip label={m.regenerate}>
+                    <Button
+                      size="icon"
+                      disabled={keysLocked}
+                      aria-label={m.regenerate}
+                      onClick={() => {
+                        setValue(generateKey())
+                        setError(undefined)
+                      }}
+                    >
+                      <Dices size={16} aria-hidden />
+                    </Button>
+                  </Tooltip>
+                </div>
+              </div>
+            </Field>
+            {(editing || tags.length === 0) && (
+              <div className="mt-4">
+                <Field
+                  id="api-key-name"
+                  label={m.keyName}
+                  description={m.keyNameHint}
+                  error={nameError}
+                >
+                  <Input
+                    id="api-key-name"
+                    value={name}
+                    disabled={namesLocked}
+                    autoComplete="off"
+                    data-1p-ignore
+                    data-lpignore="true"
+                    aria-invalid={nameError ? true : undefined}
+                    aria-describedby={nameError ? 'api-key-name-error' : 'api-key-name-description'}
+                    onChange={(event) => {
+                      setName(event.target.value)
+                      setNameError(undefined)
+                    }}
+                  />
+                </Field>
+              </div>
+            )}
+            {accounts.data && accounts.data.accounts.length > 0 && (
+              <fieldset className="mt-4 flex flex-col gap-2">
+                <legend className="text-sm font-medium">{m.keyAccounts}</legend>
+                <p className="text-sm text-foreground-muted">{m.keyAccountsHint}</p>
+                <SearchInput
+                  clearLabel={app.clearSearch}
+                  aria-label={m.keyAccountsSearch}
+                  placeholder={m.keyAccountsSearch}
+                  value={query}
+                  onChange={(event) => {
+                    setQuery(event.target.value)
+                  }}
+                />
+                <ul className="flex max-h-[264px] flex-col overflow-y-auto rounded-md border border-border py-1">
+                  {shown.length === 0 ? (
+                    <li className="px-3 py-2 text-sm text-foreground-muted">{m.keyAccountsNone}</li>
+                  ) : (
+                    shown.map((account) => (
+                      <li key={account.id}>
+                        <label className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm hover:bg-hover">
+                          <Checkbox
+                            checked={bound.includes(account.id)}
+                            disabled={bindingsLocked}
+                            onCheckedChange={(checked) => {
+                              setBound((current) =>
+                                checked === true
+                                  ? [...current, account.id]
+                                  : current.filter((id) => id !== account.id),
+                              )
+                            }}
+                          />
+                          <span className="truncate">{account.label ?? account.id}</span>
+                        </label>
+                      </li>
+                    ))
+                  )}
+                </ul>
+              </fieldset>
+            )}
+          </form>
+        </DialogContent>
+      )}
     </Dialog>
   )
 }
@@ -345,12 +485,13 @@ export function AddKeyButton({ primary = false }: { primary?: boolean }) {
   )
 }
 
-// ApiKeyList 列出 API key 与备注名，可复制、修改与删除，删除后 5 秒内可撤销；API_KEYS 由进程环境变量决定时只能修改绑定的账户与备注名
+// ApiKeyList 列出 API key 与备注名，默认以 •••• 加末 4 位脱敏显示、单条可切换明文，列表限高滚动；可复制、修改与删除，删除后 5 秒内可撤销；API_KEYS 由进程环境变量决定时只能修改绑定的账户与备注名
 export function ApiKeyList() {
   const m = useMessages('connect')
   const app = useMessages('app')
   const settingsText = useMessages('settings')
   const { settings, keys, bindings, names, keysLocked, write } = useApiKeys()
+  const [revealed, setRevealed] = useState<ReadonlySet<string>>(new Set())
   if (settings.isPending) return <Loading label={app.loading} rows={2} />
   if (settings.isError) {
     return (
@@ -372,84 +513,111 @@ export function ApiKeyList() {
   }
   return (
     <>
-      <ul className="flex flex-col overflow-hidden rounded-md border border-border">
-        {keys.map((key, index) => (
-          <li
-            key={key}
-            className="flex items-center gap-1 border-t border-border py-2 pr-2 pl-4 first:border-t-0"
-          >
-            <KeyRound size={16} aria-hidden className="mr-2 shrink-0 text-foreground-muted" />
-            {names[key] && (
-              <span className="mr-2 max-w-[40%] shrink-0 truncate text-sm font-medium">
-                {names[key]}
-              </span>
-            )}
-            <code
-              aria-label={fill(m.keyLabel, { index: index + 1 })}
-              className="min-w-0 flex-1 truncate font-mono text-sm select-all"
+      <ul className="flex max-h-[240px] flex-col overflow-y-auto rounded-md border border-border">
+        {keys.map((key, index) => {
+          const shown = revealed.has(key)
+          return (
+            <li
+              key={key}
+              className="flex items-center gap-1 border-t border-border py-2 pr-2 pl-4 first:border-t-0"
             >
-              {key}
-            </code>
-            {bindings[key]?.length ? (
-              <span className="shrink-0 text-sm text-foreground-muted">
-                {fill(m.keyBound, { count: bindings[key].length })}
-              </span>
-            ) : null}
-            <CopyButton
-              value={key}
-              label={fill(m.copyKey, { index: index + 1 })}
-              copiedLabel={m.copied}
-              onCopy={() => {
-                markProgress({ endpoint: true })
-              }}
-            />
-            <KeyDialog
-              index={index}
-              tooltip={m.editKeyShort}
-              trigger={
+              <KeyRound size={16} aria-hidden className="mr-2 shrink-0 text-foreground-muted" />
+              {names[key] && (
+                <span className="mr-2 max-w-[40%] shrink-0 truncate text-sm font-medium">
+                  {names[key]}
+                </span>
+              )}
+              <code
+                aria-label={fill(m.keyLabel, { index: index + 1 })}
+                className="min-w-0 flex-1 truncate font-mono text-sm select-all"
+              >
+                {shown ? key : maskKey(key)}
+              </code>
+              {bindings[key]?.length ? (
+                <span className="shrink-0 text-sm text-foreground-muted">
+                  {fill(m.keyBound, { count: bindings[key].length })}
+                </span>
+              ) : null}
+              <Tooltip label={shown ? m.hideKey : m.showKey}>
                 <Button
                   variant="ghost"
                   size="icon"
-                  aria-label={fill(m.editKey, { index: index + 1 })}
+                  aria-label={shown ? m.hideKey : m.showKey}
+                  aria-pressed={shown}
                   className="size-control-sm"
+                  onClick={() => {
+                    setRevealed((current) => {
+                      const next = new Set(current)
+                      if (next.has(key)) next.delete(key)
+                      else next.add(key)
+                      return next
+                    })
+                  }}
                 >
-                  <Pencil size={16} aria-hidden />
+                  {shown ? <EyeOff size={16} aria-hidden /> : <Eye size={16} aria-hidden />}
                 </Button>
-              }
-            />
-            <Tooltip label={fill(m.deleteKey, { index: index + 1 })}>
-              <Button
-                variant="ghost"
-                size="icon"
-                disabled={keysLocked}
-                aria-label={fill(m.deleteKey, { index: index + 1 })}
-                className="size-control-sm enabled:hover:text-error-text"
-                onClick={() => {
-                  const before = keys
-                  const beforeBindings = bindings
-                  const beforeNames = names
-                  write(
-                    keys.filter((item) => item !== key),
-                    () => {
-                      toast({
-                        tone: 'success',
-                        title: fill(m.deletedKey, { key: maskKey(key) }),
-                        action: {
-                          label: m.undo,
-                          onClick: () => {
-                            write(before, undefined, beforeBindings, beforeNames)
-                          },
-                        },
-                      })
-                    },
-                  )
+              </Tooltip>
+              <CopyButton
+                value={key}
+                label={fill(m.copyKey, { index: index + 1 })}
+                copiedLabel={m.copied}
+                onCopy={() => {
+                  markProgress({ endpoint: true })
                 }}
-              >
-                <Trash2 size={16} aria-hidden />
-              </Button>
-            </Tooltip>
-          </li>
-        ))}
+              />
+              <KeyDialog
+                index={index}
+                tooltip={m.editKeyShort}
+                trigger={
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    aria-label={fill(m.editKey, { index: index + 1 })}
+                    className="size-control-sm"
+                  >
+                    <Pencil size={16} aria-hidden />
+                  </Button>
+                }
+              />
+              <Tooltip label={fill(m.deleteKey, { index: index + 1 })}>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  disabled={keysLocked}
+                  aria-label={fill(m.deleteKey, { index: index + 1 })}
+                  className="size-control-sm enabled:hover:text-error-text"
+                  onClick={() => {
+                    const before = keys
+                    const beforeBindings = bindings
+                    const beforeNames = names
+                    setRevealed((current) => {
+                      const next = new Set(current)
+                      next.delete(key)
+                      return next
+                    })
+                    write(
+                      keys.filter((item) => item !== key),
+                      () => {
+                        toast({
+                          tone: 'success',
+                          title: fill(m.deletedKey, { key: maskKey(key) }),
+                          action: {
+                            label: m.undo,
+                            onClick: () => {
+                              write(before, undefined, beforeBindings, beforeNames)
+                            },
+                          },
+                        })
+                      },
+                    )
+                  }}
+                >
+                  <Trash2 size={16} aria-hidden />
+                </Button>
+              </Tooltip>
+            </li>
+          )
+        })}
       </ul>
       {keysLocked && (
         <p className="mt-2 text-sm text-foreground-muted">

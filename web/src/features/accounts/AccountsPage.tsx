@@ -1,5 +1,5 @@
-import { Download, Trash2, Users } from 'lucide-react'
-import { useCallback, useMemo, useState } from 'react'
+import { Download, LoaderCircle, Trash2, Users } from 'lucide-react'
+import { memo, useCallback, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router'
 
 import { Button } from '@/components/ui/button'
@@ -16,6 +16,7 @@ import { AccountTable, type RowActions } from '@/features/accounts/AccountTable'
 import {
   type BatchKind,
   useAccountRemoval,
+  useAccountTasks,
   useAccountUsage,
   useBatchAccounts,
   useQuotaRefresh,
@@ -24,6 +25,7 @@ import {
   useToggleAccount,
   useVerifyAccount,
   useVerifyingAccounts,
+  useVerifyReturnCheck,
 } from '@/features/accounts/actions'
 import { AddAccountButton, LoginTasks } from '@/features/accounts/AddAccountDialog'
 import { ProxyDialog } from '@/features/accounts/ProxyDialog'
@@ -36,6 +38,9 @@ import { WarmupDialog } from '@/features/warmup/WarmupDialog'
 import { fill, useMessages } from '@/lib/i18n'
 import { changeParams } from '@/lib/params'
 import { useNow } from '@/lib/time'
+
+// MemoAccountTable 避免打开或关闭详情抽屉等弹层时重复渲染整张账户表
+const MemoAccountTable = memo(AccountTable)
 
 // pageSize 是每页账户数
 const pageSize = 20
@@ -96,7 +101,12 @@ export function AccountsPage() {
   const verifying = useVerifyingAccounts()
   const pendingQuota = useRefreshingAccounts()
   const quotaRefresh = useQuotaRefresh()
-  const refreshing = new Set([...pendingQuota, ...quotaRefresh.running])
+  const tasks = useAccountTasks()
+  const taskNow = useNow(1000, tasks.size > 0)
+  const refreshing = useMemo(
+    () => new Set([...pendingQuota, ...quotaRefresh.running]),
+    [pendingQuota, quotaRefresh.running],
+  )
   const batch = useBatchAccounts()
   const { hidden, remove } = useAccountRemoval()
   const [params, setParams] = useSearchParams()
@@ -154,12 +164,23 @@ export function AccountsPage() {
     ],
   )
 
-  const list = (accounts.data?.accounts ?? []).filter((account) => !hidden.has(account.id))
-  const lastUsed = new Map(list.map((account) => [account.id, usage.get(account.id)?.last_at]))
-  const visible = sortAccounts(
-    list.filter((account) => matches(account, filter, query)),
-    sort,
-    lastUsed,
+  const list = useMemo(
+    () => (accounts.data?.accounts ?? []).filter((account) => !hidden.has(account.id)),
+    [accounts.data, hidden],
+  )
+  useVerifyReturnCheck(list, verify.mutate)
+  const lastUsed = useMemo(
+    () => new Map(list.map((account) => [account.id, usage.get(account.id)?.last_at])),
+    [list, usage],
+  )
+  const visible = useMemo(
+    () =>
+      sortAccounts(
+        list.filter((account) => matches(account, filter, query)),
+        sort,
+        lastUsed,
+      ),
+    [list, filter, query, sort, lastUsed],
   )
   const picked = visible.filter((account) => selected.has(account.id))
   const failing = picked.filter((account) => account.state === 'error')
@@ -169,11 +190,23 @@ export function AccountsPage() {
   const running = batch.isPending ? batch.variables.kind : undefined
   const pages = Math.max(1, Math.ceil(visible.length / pageSize))
   const page = Math.min(pages, Math.max(1, Number(params.get('page')) || 1))
-  const shown = visible.slice((page - 1) * pageSize, page * pageSize)
+  const shown = useMemo(
+    () => visible.slice((page - 1) * pageSize, page * pageSize),
+    [visible, page],
+  )
   const counts = new Map<string, number>()
   for (const account of list)
     counts.set(statusOf(account), (counts.get(statusOf(account)) ?? 0) + 1)
   const ready = counts.get('ready') ?? 0
+  const openAccount = useCallback(
+    (id: string) => {
+      setParam({ account: id })
+    },
+    [setParam],
+  )
+  const closeAccount = useCallback(() => {
+    setParam({ account: '' })
+  }, [setParam])
   const detail = list.find((account) => account.id === detailId)
   const proxyAccount = list.find((account) => account.id === proxyFor?.id)
 
@@ -295,25 +328,43 @@ export function AccountsPage() {
                       <Button
                         key={kind}
                         size="sm"
-                        loading={running === kind}
+                        aria-busy={running === kind || undefined}
                         disabled={batch.isPending}
                         onClick={() => {
                           runBatch(kind, picked)
                         }}
                       >
-                        {label}
+                        {running === kind && (
+                          <LoaderCircle size={14} aria-hidden className="animate-spin" />
+                        )}
+                        {batch.progress?.kind === kind
+                          ? fill(m.batchProgress, {
+                              action: label,
+                              done: batch.progress.done,
+                              total: batch.progress.total,
+                            })
+                          : label}
                       </Button>
                     ))}
                     <Tooltip disabledReason={failing.length === 0 && m.batchVerifyNone}>
                       <Button
                         size="sm"
-                        loading={running === 'verify'}
+                        aria-busy={running === 'verify' || undefined}
                         disabled={batch.isPending || failing.length === 0}
                         onClick={() => {
                           runBatch('verify', failing)
                         }}
                       >
-                        {m.batchVerify}
+                        {running === 'verify' && (
+                          <LoaderCircle size={14} aria-hidden className="animate-spin" />
+                        )}
+                        {batch.progress?.kind === 'verify'
+                          ? fill(m.batchProgress, {
+                              action: m.batchVerify,
+                              done: batch.progress.done,
+                              total: batch.progress.total,
+                            })
+                          : m.batchVerify}
                       </Button>
                     </Tooltip>
                     <Button
@@ -351,13 +402,15 @@ export function AccountsPage() {
                     </Button>
                   </div>
                 )}
-                <AccountTable
+                <MemoAccountTable
                   accounts={shown}
                   lastUsed={lastUsed}
                   now={now}
+                  taskNow={taskNow}
                   selected={selected}
                   verifying={verifying}
                   refreshing={refreshing}
+                  tasks={tasks}
                   quotaRefresh={quotaRefresh}
                   actions={actions}
                 />
@@ -386,15 +439,13 @@ export function AccountsPage() {
         account={detail}
         usage={detail ? usage.get(detail.id) : undefined}
         now={now}
+        taskNow={taskNow}
         verifying={detail !== undefined && verifying.has(detail.id)}
         refreshing={detail !== undefined && refreshing.has(detail.id)}
+        task={detail ? tasks.get(detail.id) : undefined}
         actions={actions}
-        onOpen={(id) => {
-          setParam({ account: id })
-        }}
-        onClose={() => {
-          setParam({ account: '' })
-        }}
+        onOpen={openAccount}
+        onClose={closeAccount}
       />
       <AccountExportDialog
         ids={exporting}

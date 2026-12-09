@@ -6,21 +6,19 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -29,8 +27,8 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-// releaseAPI 是 GitHub 最新发行版本接口
-const releaseAPI = "https://api.github.com/repos/Mag1cFall/Antigravity2API/releases/latest"
+// releaseRepo 是 GitHub 仓库网页地址，版本号取 releases/latest 的跳转，发行说明取 releases.atom，发行包取 releases/download
+const releaseRepo = "https://github.com/Mag1cFall/Antigravity2API"
 
 // releaseCheckInterval 是最新发行版本的缓存时长
 const releaseCheckInterval = time.Hour
@@ -46,20 +44,23 @@ func Version() string {
 	return "(devel)"
 }
 
-// githubRelease 是 GitHub 发行版本接口中用到的字段
+// githubRelease 是最新正式发行版本：版本号、GitHub 渲染的 HTML 发行说明、发布页地址与发布时间
 type githubRelease struct {
-	TagName     string        `json:"tag_name"`
-	Body        string        `json:"body"`
-	HTMLURL     string        `json:"html_url"`
-	PublishedAt time.Time     `json:"published_at"`
-	Assets      []githubAsset `json:"assets"`
+	TagName     string
+	Body        string
+	HTMLURL     string
+	PublishedAt time.Time
 }
 
-// githubAsset 是发行版本中的一个文件
-type githubAsset struct {
-	Name   string `json:"name"`
-	URL    string `json:"browser_download_url"`
-	Digest string `json:"digest"`
+// releaseFeed 是 releases.atom 中用到的字段
+type releaseFeed struct {
+	Entries []struct {
+		Updated time.Time `xml:"updated"`
+		Link    struct {
+			Href string `xml:"href,attr"`
+		} `xml:"link"`
+		Content string `xml:"content"`
+	} `xml:"entry"`
 }
 
 // updateStatus 是 GET /api/update 的响应
@@ -79,7 +80,7 @@ type updateStatus struct {
 	LogDir string `json:"log_dir"`
 }
 
-// updateProgress 是在线更新的阶段（download、verify、install、restart）与发行包的已下载和总字节数，总字节数未知时为 0
+// updateProgress 是在线更新的阶段（download、install、restart）与发行包的已下载和总字节数，总字节数未知时为 0
 type updateProgress struct {
 	Stage      string `json:"stage"`
 	Downloaded int64  `json:"downloaded"`
@@ -92,7 +93,7 @@ type updateConflict string
 // Error 返回冲突原因
 func (e updateConflict) Error() string { return string(e) }
 
-// selfUpdater 读取最新发行版本、下载校验发行包并安装到当前可执行文件
+// selfUpdater 读取最新发行版本、下载发行包并安装到当前可执行文件
 type selfUpdater struct {
 	server     *server
 	version    string
@@ -111,7 +112,7 @@ type selfUpdater struct {
 func newSelfUpdater(s *server) *selfUpdater {
 	version := Version()
 	executable, _ := os.Executable()
-	return &selfUpdater{server: s, version: version, mode: updateMode(version), releaseURL: releaseAPI, executable: executable}
+	return &selfUpdater{server: s, version: version, mode: updateMode(version), releaseURL: releaseRepo, executable: executable}
 }
 
 // updateMode 返回更新方式：development 为源码构建，container 随镜像更新，binary 可原地替换
@@ -152,7 +153,7 @@ func (u *selfUpdater) status(ctx context.Context, refresh bool) (updateStatus, e
 	return u.statusLocked(), nil
 }
 
-// apply 下载最新发行包，校验 SHA-256 后安装并重启到新版本
+// apply 下载并安装最新发行包，成功后进入 restart 阶段，重启由调用方在回复之后发起
 func (u *selfUpdater) apply(ctx context.Context) (updateStatus, error) {
 	u.mu.Lock()
 	switch {
@@ -187,9 +188,7 @@ func (u *selfUpdater) apply(ctx context.Context) (updateStatus, error) {
 	u.release, u.checked, u.checkErr = release, time.Now(), nil
 	u.progress.Stage = "restart"
 	slog.Info("在线更新完成 | 版本="+release.TagName, "source", "service")
-	status := u.statusLocked()
-	u.server.deps.Restart()
-	return status, nil
+	return u.statusLocked(), nil
 }
 
 // statusLocked 在持有锁时生成更新状态
@@ -210,37 +209,70 @@ func (u *selfUpdater) statusLocked() updateStatus {
 	return status
 }
 
-// fetchRelease 读取 GitHub 最新发行版本，总时限 releaseCheckTimeout
+// fetchRelease 读取最新正式发行版本，总时限 releaseCheckTimeout
 func (u *selfUpdater) fetchRelease(ctx context.Context) (*githubRelease, error) {
 	ctx, cancel := context.WithTimeout(ctx, releaseCheckTimeout)
 	defer cancel()
-	response, err := u.get(ctx, u.releaseURL, "application/vnd.github+json")
+	release, err := u.latestRelease(ctx)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			err = fmt.Errorf("GitHub 在 %d 秒内没有响应", int(releaseCheckTimeout/time.Second))
 		}
 		return nil, fmt.Errorf("读取最新发行版本: %w", err)
 	}
-	defer response.Body.Close()
-	var release githubRelease
-	if err := json.NewDecoder(response.Body).Decode(&release); err != nil {
-		return nil, fmt.Errorf("解析最新发行版本: %w", err)
-	}
-	return &release, nil
+	return release, nil
 }
 
-// download 下载 release 中名为 name 的发行包并按发行版本记录的 SHA-256 校验
+// latestRelease 从 releases/latest 的跳转目标取版本号与发布页地址，再从 releases.atom 中该版本的条目取发行说明与发布时间
+func (u *selfUpdater) latestRelease(ctx context.Context) (*githubRelease, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodHead, u.releaseURL+"/releases/latest", nil)
+	if err != nil {
+		return nil, err
+	}
+	client := u.server.httpClient()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	response.Body.Close()
+	location, err := response.Location()
+	if err != nil {
+		return nil, fmt.Errorf("HTTP %d %s", response.StatusCode, http.StatusText(response.StatusCode))
+	}
+	release := &githubRelease{TagName: releaseTag(location.Path), HTMLURL: location.String()}
+	if release.TagName == "" {
+		return nil, fmt.Errorf("最新发行版本跳转到 %s，其中没有版本号", location)
+	}
+	response, err = u.get(ctx, u.releaseURL+"/releases.atom", "application/atom+xml")
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	var feed releaseFeed
+	if err := xml.NewDecoder(response.Body).Decode(&feed); err != nil {
+		return nil, fmt.Errorf("解析发行说明: %w", err)
+	}
+	for _, entry := range feed.Entries {
+		if link, err := url.Parse(entry.Link.Href); err == nil && releaseTag(link.Path) == release.TagName {
+			release.Body, release.PublishedAt = strings.TrimSpace(entry.Content), entry.Updated
+		}
+	}
+	return release, nil
+}
+
+// releaseTag 返回 /<仓库>/releases/tag/<版本号> 路径中的版本号，其他路径为空
+func releaseTag(path string) string {
+	_, tag, _ := strings.Cut(path, "/releases/tag/")
+	if strings.Contains(tag, "/") {
+		return ""
+	}
+	return tag
+}
+
+// download 经 releases/download 下载 release 中名为 name 的发行包
 func (u *selfUpdater) download(ctx context.Context, release *githubRelease, name string) ([]byte, error) {
-	index := slices.IndexFunc(release.Assets, func(asset githubAsset) bool { return asset.Name == name })
-	if index < 0 {
-		return nil, fmt.Errorf("发行版本 %s 没有 %s", release.TagName, name)
-	}
-	asset := release.Assets[index]
-	expected, ok := strings.CutPrefix(asset.Digest, "sha256:")
-	if !ok {
-		return nil, fmt.Errorf("发行包 %s 缺少 SHA-256 摘要", name)
-	}
-	response, err := u.get(ctx, asset.URL, "application/octet-stream")
+	response, err := u.get(ctx, u.releaseURL+"/releases/download/"+release.TagName+"/"+name, "application/octet-stream")
 	if err != nil {
 		return nil, fmt.Errorf("下载 %s: %w", name, err)
 	}
@@ -251,10 +283,6 @@ func (u *selfUpdater) download(ctx context.Context, release *githubRelease, name
 	response.Body.Close()
 	if err != nil {
 		return nil, fmt.Errorf("下载 %s: %w", name, err)
-	}
-	u.setStage("verify")
-	if sum := sha256.Sum256(archive); hex.EncodeToString(sum[:]) != expected {
-		return nil, fmt.Errorf("发行包 %s 的 SHA-256 与发行版本记录不一致", name)
 	}
 	u.setStage("install")
 	return archive, nil
@@ -297,19 +325,20 @@ func (u *selfUpdater) get(ctx context.Context, address string, accept string) (*
 	return response, nil
 }
 
-// replaceExecutable 下载当前构建对应的发行包，校验后取出可执行文件替换正在运行的可执行文件
+// replaceExecutable 下载当前构建对应的发行包，取出可执行文件替换正在运行的可执行文件
 func (u *selfUpdater) replaceExecutable(ctx context.Context, release *githubRelease) error {
 	name := releasePackage(release.TagName)
 	archive, err := u.download(ctx, release, name)
 	if err != nil {
 		return err
 	}
-	executable, err := extractExecutable(archive, name, executableName())
+	executable, _, err := openExecutable(archive, name, executableName())
 	if err != nil {
 		return err
 	}
+	defer executable.Close()
 	slog.Info("在线更新 | 阶段=2/2 替换可执行文件 | 版本="+release.TagName, "source", "service")
-	if err := selfupdate.Apply(bytes.NewReader(executable), selfupdate.Options{TargetPath: u.executable}); err != nil {
+	if err := selfupdate.Apply(executable, selfupdate.Options{TargetPath: u.executable}); err != nil {
 		if rollback := selfupdate.RollbackError(err); rollback != nil {
 			return fmt.Errorf("替换可执行文件: %w；恢复原文件失败: %v", err, rollback)
 		}
@@ -321,11 +350,20 @@ func (u *selfUpdater) replaceExecutable(ctx context.Context, release *githubRele
 // removeReplaced 删除在线更新替换后留在可执行文件旁的旧版本：Wails 更新器改名的 <文件名>.old.<时间> 与 selfupdate 隐藏的 .<文件名>.old
 func (u *selfUpdater) removeReplaced() {
 	directory, name := filepath.Split(u.executable)
-	files, _ := filepath.Glob(filepath.Join(directory, name+".old.*"))
-	for _, file := range append(files, filepath.Join(directory, "."+name+".old")) {
-		if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			slog.Warn("删除在线更新留下的旧版本失败 | 错误="+err.Error(), "source", "service")
+	entries, _ := os.ReadDir(directory)
+	for _, entry := range entries {
+		if file := entry.Name(); strings.HasPrefix(file, name+".old.") || file == "."+name+".old" {
+			if err := os.Remove(filepath.Join(directory, file)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				slog.Warn("删除在线更新留下的旧版本失败 | 错误="+err.Error(), "source", "service")
+			}
 		}
+	}
+}
+
+// removeLegacyWebviewData 删除 v0.1.0 至 v0.1.6 的 Windows 桌面版写在运行数据目录 directory 里的 WebView2 数据目录 webview
+func removeLegacyWebviewData(directory string) {
+	if err := os.RemoveAll(filepath.Join(directory, "webview")); err != nil {
+		slog.Warn("删除旧版本留下的浏览器数据目录失败 | 错误="+err.Error(), "source", "service")
 	}
 }
 
@@ -337,12 +375,12 @@ func executableName() string {
 	return "antigravity2api"
 }
 
-// extractExecutable 从 zip 或 tar.gz 发行包中取出名为 binary 的可执行文件
-func extractExecutable(archive []byte, name string, binary string) ([]byte, error) {
+// openExecutable 打开 zip 或 tar.gz 发行包中名为 binary 的可执行文件，边读边解压，返回其读取器与解压后的字节数
+func openExecutable(archive []byte, name string, binary string) (io.ReadCloser, int64, error) {
 	if strings.HasSuffix(name, ".zip") {
 		reader, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
 		if err != nil {
-			return nil, fmt.Errorf("读取发行包: %w", err)
+			return nil, 0, fmt.Errorf("读取发行包: %w", err)
 		}
 		for _, file := range reader.File {
 			if path.Base(file.Name) != binary {
@@ -350,28 +388,27 @@ func extractExecutable(archive []byte, name string, binary string) ([]byte, erro
 			}
 			opened, err := file.Open()
 			if err != nil {
-				return nil, fmt.Errorf("读取发行包: %w", err)
+				return nil, 0, fmt.Errorf("读取发行包: %w", err)
 			}
-			defer opened.Close()
-			return io.ReadAll(opened)
+			return opened, int64(file.UncompressedSize64), nil
 		}
-		return nil, fmt.Errorf("发行包中没有 %s", binary)
+		return nil, 0, fmt.Errorf("发行包中没有 %s", binary)
 	}
 	compressed, err := gzip.NewReader(bytes.NewReader(archive))
 	if err != nil {
-		return nil, fmt.Errorf("读取发行包: %w", err)
+		return nil, 0, fmt.Errorf("读取发行包: %w", err)
 	}
 	reader := tar.NewReader(compressed)
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("发行包中没有 %s", binary)
+			return nil, 0, fmt.Errorf("发行包中没有 %s", binary)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("读取发行包: %w", err)
+			return nil, 0, fmt.Errorf("读取发行包: %w", err)
 		}
 		if header.Typeflag == tar.TypeReg && path.Base(header.Name) == binary {
-			return io.ReadAll(reader)
+			return io.NopCloser(reader), header.Size, nil
 		}
 	}
 }
@@ -386,7 +423,7 @@ func (s *server) getUpdate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, status)
 }
 
-// postUpdate 下载并安装最新发行版本，成功后服务重启到新版本；管理端断开时更新照常完成
+// postUpdate 下载并安装最新发行版本，成功后写出 202 再重启到新版本；管理端断开时更新照常完成
 func (s *server) postUpdate(w http.ResponseWriter, r *http.Request) {
 	status, err := s.updater.apply(context.WithoutCancel(r.Context()))
 	var conflict updateConflict
@@ -397,5 +434,7 @@ func (s *server) postUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "update_failed", err.Error())
 	default:
 		writeJSON(w, http.StatusAccepted, status)
+		http.NewResponseController(w).Flush()
+		s.deps.Restart()
 	}
 }

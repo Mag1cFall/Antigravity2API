@@ -27,6 +27,9 @@ import (
 // h3Conn 是一条到更新清单主机的 HTTP/3 连接：握手完成即发控制流，QPACK 编码器与解码器流首次使用时才写入流类型；confirmed 在收到 HANDSHAKE_DONE 时关闭
 type h3Conn struct {
 	conn      *quic.Conn
+	transport *quic.Transport
+	socket    *net.UDPConn
+	closeOnce sync.Once
 	control   *quic.SendStream
 	decoder   *quic.SendStream
 	encoder   *quic.SendStream
@@ -37,7 +40,25 @@ type h3Conn struct {
 	acked     bool
 }
 
-// dialH3 以 Chromium 的 Initial 向 host:443 发起 QUIC 握手，Initial 航班发出或拨号结束时调用 sent；握手完成后依次打开控制、QPACK 解码器、QPACK 编码器单向流并发出控制流，连接空闲超时后关闭并释放 UDP 套接字
+// close 关闭 HTTP/3 连接并释放底层 QUIC 传输与 UDP 套接字，可重复调用
+func (c *h3Conn) close() {
+	if c == nil {
+		return
+	}
+	c.closeOnce.Do(func() {
+		if c.conn != nil {
+			_ = c.conn.CloseWithError(0, "")
+		}
+		if c.transport != nil {
+			_ = c.transport.Close()
+		}
+		if c.socket != nil {
+			_ = c.socket.Close()
+		}
+	})
+}
+
+// dialH3 以 Chromium 的 Initial 向 host:443 发起 QUIC 握手，Initial 航班发出或拨号结束时调用 sent；握手完成后依次打开控制、QPACK 解码器、QPACK 编码器单向流并发出控制流，连接关闭或空闲超时后释放 UDP 套接字
 func dialH3(ctx context.Context, host string, sent func()) (*h3Conn, error) {
 	defer sent()
 	address, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, "443"))
@@ -56,11 +77,15 @@ func dialH3(ctx context.Context, host string, sent func()) (*h3Conn, error) {
 	config.Tracer = func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return trace }
 	conn, err := dialer.Dial(ctx, address, &qtls.Config{ServerName: host, NextProtos: []string{"h3"}}, config)
 	if err != nil {
-		transport.Close()
+		_ = transport.Close()
+		_ = socket.Close()
 		return nil, err
 	}
-	context.AfterFunc(conn.Context(), func() { transport.Close() })
-	c := &h3Conn{conn: conn, qpack: qpack.NewDecoderWithCapacity(65536), settings: make(chan struct{}), confirmed: confirmed}
+	c := &h3Conn{
+		conn: conn, transport: transport, socket: socket,
+		qpack: qpack.NewDecoderWithCapacity(65536), settings: make(chan struct{}), confirmed: confirmed,
+	}
+	context.AfterFunc(conn.Context(), c.close)
 	if c.control, err = conn.OpenUniStream(); err == nil {
 		if c.decoder, err = conn.OpenUniStream(); err == nil {
 			c.encoder, err = conn.OpenUniStream()
@@ -70,7 +95,7 @@ func dialH3(ctx context.Context, host string, sent func()) (*h3Conn, error) {
 		_, err = c.control.Write(controlPreface())
 	}
 	if err != nil {
-		conn.CloseWithError(0, "")
+		c.close()
 		return nil, err
 	}
 	go c.accept()
@@ -247,11 +272,13 @@ func encoderInstruction(r *bufio.Reader) ([]byte, error) {
 	return instruction, err
 }
 
-// confirm 等待对端以 HANDSHAKE_DONE 确认握手，连接先结束时返回结束原因
-func (c *h3Conn) confirm() error {
+// confirm 等待对端以 HANDSHAKE_DONE 确认握手，ctx 取消或连接先结束时返回原因
+func (c *h3Conn) confirm(ctx context.Context) error {
 	select {
 	case <-c.confirmed:
 		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-c.conn.Context().Done():
 		return context.Cause(c.conn.Context())
 	}

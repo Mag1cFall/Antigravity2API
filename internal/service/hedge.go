@@ -98,7 +98,7 @@ func (stats *firstEventStats) seed(rows []requestdb.Row) {
 	}
 }
 
-// seedFirstEvents 从请求账本读取 firstEventSampleAge 内的全部记录补入首字样本
+// seedFirstEvents 从请求账本读取 firstEventSampleAge 内的全部记录补入首字样本，并按各账户最近一次请求的时刻恢复 round-robin 的轮换顺序
 func (s *Service) seedFirstEvents() error {
 	now := time.Now()
 	rows, _, err := s.ledger.Records(context.Background(), requestdb.RecordQuery{From: now.Add(-firstEventSampleAge), To: now, Limit: 1 << 20})
@@ -106,6 +106,13 @@ func (s *Service) seedFirstEvents() error {
 		return err
 	}
 	s.firstEvents.seed(rows)
+	last := make(map[string]time.Time)
+	for _, row := range rows {
+		if row.Account != "" && row.Time.After(last[row.Account]) {
+			last[row.Account] = row.Time
+		}
+	}
+	s.pool.SeedRotation(last)
 	return nil
 }
 
@@ -146,8 +153,8 @@ func (s *Service) hedgeDelay(cfg *config.Config, request antigravity.GenerateReq
 	return p95, samples >= firstEventMinSamples && bytes <= s.firstEvents.size(model.ID, now)
 }
 
-// hedgeLease 不等待槽位，立即为备用请求取得租约：先用请求可用、尚未尝试且没有进行中请求的其他账户，再用原账户的空闲槽位；都没有时返回 nil
-func (s *Service) hedgeLease(request antigravity.GenerateRequest, primary string, tried map[string]bool, model antigravity.CatalogModel) *balancer.Lease {
+// hedgeLease 不等待槽位，立即为备用请求取得租约：只用请求可用、尚未尝试且没有进行中请求的其他账户，没有时返回 nil；官方客户端不会在同一账户上并发同一会话的生成
+func (s *Service) hedgeLease(request antigravity.GenerateRequest, tried map[string]bool, model antigravity.CatalogModel) *balancer.Lease {
 	now, cancel := context.WithCancel(context.Background())
 	cancel()
 	s.mu.Lock()
@@ -162,9 +169,6 @@ func (s *Service) hedgeLease(request antigravity.GenerateRequest, primary string
 	excluded := skip(request, tried, s.store.Enabled)
 	lowerTier := s.lowerTier(model)
 	if lease, err := s.pool.Acquire(now, model.ID, "", func(id string) bool { return excluded(id) || !idle[id] }, lowerTier); err == nil {
-		return lease
-	}
-	if lease, err := s.pool.Acquire(now, model.ID, "", func(id string) bool { return id != primary }, lowerTier); err == nil {
 		return lease
 	}
 	return nil
@@ -195,6 +199,16 @@ func (s *Service) await(ctx context.Context, primary *upstreamStream, plan *hedg
 	}()
 	primaryDone := primary.done
 	var hedgeDone chan struct{}
+	// reject 取消首个上游事件为错误的一方，排空事件后以该错误交给失败处理，账户按原因处理（如账户受限时停用）
+	reject := func(stream *upstreamStream) {
+		stream.cancel()
+		if stream.events != nil {
+			for range stream.events {
+			}
+		}
+		stream.err = stream.first.Err
+		failed(stream)
+	}
 	for {
 		select {
 		case <-primaryDone:
@@ -204,7 +218,7 @@ func (s *Service) await(ctx context.Context, primary *upstreamStream, plan *hedg
 				continue
 			}
 			if primary.first.Kind == antigravity.EventError && hedgeDone != nil {
-				supersede(ctx, primary, "原请求的首个上游事件为错误")
+				reject(primary)
 				continue
 			}
 			if primary.err == nil && primary.first.Kind != antigravity.EventError {
@@ -222,7 +236,7 @@ func (s *Service) await(ctx context.Context, primary *upstreamStream, plan *hedg
 				continue
 			}
 			if hedge.first.Kind == antigravity.EventError && primaryDone != nil {
-				supersede(ctx, hedge, "备用请求的首个上游事件为错误")
+				reject(hedge)
 				continue
 			}
 			hedge.applyTrace(requestdb.TraceFrom(ctx))

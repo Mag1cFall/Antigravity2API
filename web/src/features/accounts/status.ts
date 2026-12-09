@@ -24,21 +24,22 @@ export const statusTone: Record<Status, BadgeTone> = {
 }
 
 // Tier 是套餐档位
-type Tier = 'ultra' | 'ultraLite' | 'pro' | 'free' | 'unknown'
+type Tier = 'ultra' | 'ultraLite' | 'pro' | 'plus' | 'free' | 'unknown'
 
-// tierOf 按套餐 ID 返回档位，例如 g1-ultra-tier、g1-pro-tier、free-tier
+// tierOf 按套餐 ID 返回档位，例如 g1-ultra-tier、g1-pro-tier、g1-plus-tier、free-tier
 export function tierOf(tier: string): Tier {
   const id = tier.toLowerCase()
   if (id.includes('ultra-lite')) return 'ultraLite'
   if (id.includes('ultra')) return 'ultra'
   if (id.includes('pro')) return 'pro'
+  if (id.includes('plus')) return 'plus'
   if (id.includes('free') || id.includes('standard')) return 'free'
   return 'unknown'
 }
 
-// earliestCooldown 返回最早结束的冷却组与截止时间
-export function earliestCooldown(account: Account) {
-  const entries = Object.entries(account.cooldown ?? {})
+// earliest 返回最早结束的额度组与截止时间
+export function earliest(times: Record<string, string> | undefined) {
+  const entries = Object.entries(times ?? {})
   if (entries.length === 0) return undefined
   return entries.reduce((first, entry) =>
     Date.parse(entry[1]) < Date.parse(first[1]) ? entry : first,

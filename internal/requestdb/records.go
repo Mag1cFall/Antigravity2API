@@ -17,11 +17,92 @@ import (
 // ErrNotFound 表示请求记录不存在
 var ErrNotFound = errors.New("请求记录不存在")
 
-// rowColumns 是 Row 对应的列
-const rowColumns = `id, time, client_request_id, response_id, protocol, path, api_key, client_ip, user_agent, stream,
- model, upstream_model, model_version, request_type, prompt_tier, cascade_id, step_index, account, quota_group,
- status, state, error_phase, upstream_status, error_code, duration_ms, first_event_ms, queue_ms,
- input_tokens, cached_tokens, reasoning_tokens, reply_tokens, tool_calls, cost_usd, error, attempts, first_output_ms`
+// recordScan 保存扫描一条请求记录时的结构与原始字段
+type recordScan struct {
+	row      Row
+	at       int64
+	costUSD  sql.NullFloat64
+	attempts string
+}
+
+// recordColumn 定义请求记录的一列：SQL 列名、扫描目标与 CSV 导出取值，确保 SQL、扫描、表头与 CSV 共用同一顺序
+type recordColumn struct {
+	name string
+	scan func(*recordScan) any
+	csv  func(*recordScan) string
+}
+
+// recordColumns 是请求记录表的完整有序列定义
+var recordColumns = []recordColumn{
+	{name: "id", scan: func(s *recordScan) any { return &s.row.ID }, csv: func(s *recordScan) string { return s.row.ID }},
+	{name: "time", scan: func(s *recordScan) any { return &s.at }, csv: func(s *recordScan) string { return time.UnixMilli(s.at).UTC().Format(time.RFC3339Nano) }},
+	{name: "client_request_id", scan: func(s *recordScan) any { return &s.row.ClientRequestID }, csv: func(s *recordScan) string { return csvText(s.row.ClientRequestID) }},
+	{name: "response_id", scan: func(s *recordScan) any { return &s.row.ResponseID }, csv: func(s *recordScan) string { return csvText(s.row.ResponseID) }},
+	{name: "protocol", scan: func(s *recordScan) any { return &s.row.Protocol }, csv: func(s *recordScan) string { return s.row.Protocol }},
+	{name: "path", scan: func(s *recordScan) any { return &s.row.Path }, csv: func(s *recordScan) string { return csvText(s.row.Path) }},
+	{name: "api_key", scan: func(s *recordScan) any { return &s.row.APIKey }, csv: func(s *recordScan) string { return csvText(s.row.APIKey) }},
+	{name: "client_ip", scan: func(s *recordScan) any { return &s.row.ClientIP }, csv: func(s *recordScan) string { return s.row.ClientIP }},
+	{name: "user_agent", scan: func(s *recordScan) any { return &s.row.UserAgent }, csv: func(s *recordScan) string { return csvText(s.row.UserAgent) }},
+	{name: "stream", scan: func(s *recordScan) any { return &s.row.Stream }, csv: func(s *recordScan) string { return strconv.FormatBool(s.row.Stream) }},
+	{name: "model", scan: func(s *recordScan) any { return &s.row.Model }, csv: func(s *recordScan) string { return csvText(s.row.Model) }},
+	{name: "upstream_model", scan: func(s *recordScan) any { return &s.row.UpstreamModel }, csv: func(s *recordScan) string { return csvText(s.row.UpstreamModel) }},
+	{name: "model_version", scan: func(s *recordScan) any { return &s.row.ModelVersion }, csv: func(s *recordScan) string { return csvText(s.row.ModelVersion) }},
+	{name: "request_type", scan: func(s *recordScan) any { return &s.row.RequestType }, csv: func(s *recordScan) string { return csvText(s.row.RequestType) }},
+	{name: "prompt_tier", scan: func(s *recordScan) any { return &s.row.PromptTier }, csv: func(s *recordScan) string { return s.row.PromptTier }},
+	{name: "cascade_id", scan: func(s *recordScan) any { return &s.row.CascadeID }, csv: func(s *recordScan) string { return csvText(s.row.CascadeID) }},
+	{name: "step_index", scan: func(s *recordScan) any { return &s.row.StepIndex }, csv: func(s *recordScan) string { return strconv.Itoa(s.row.StepIndex) }},
+	{name: "account", scan: func(s *recordScan) any { return &s.row.Account }, csv: func(s *recordScan) string { return csvText(s.row.Account) }},
+	{name: "quota_group", scan: func(s *recordScan) any { return &s.row.QuotaGroup }, csv: func(s *recordScan) string { return s.row.QuotaGroup }},
+	{name: "status", scan: func(s *recordScan) any { return &s.row.Status }, csv: func(s *recordScan) string { return strconv.Itoa(s.row.Status) }},
+	{name: "state", scan: func(s *recordScan) any { return &s.row.State }, csv: func(s *recordScan) string { return s.row.State }},
+	{name: "error_phase", scan: func(s *recordScan) any { return &s.row.ErrorPhase }, csv: func(s *recordScan) string { return s.row.ErrorPhase }},
+	{name: "upstream_status", scan: func(s *recordScan) any { return &s.row.UpstreamStatus }, csv: func(s *recordScan) string { return strconv.Itoa(s.row.UpstreamStatus) }},
+	{name: "error_code", scan: func(s *recordScan) any { return &s.row.ErrorCode }, csv: func(s *recordScan) string { return csvText(s.row.ErrorCode) }},
+	{name: "duration_ms", scan: func(s *recordScan) any { return &s.row.DurationMS }, csv: func(s *recordScan) string { return strconv.FormatInt(s.row.DurationMS, 10) }},
+	{name: "first_event_ms", scan: func(s *recordScan) any { return &s.row.FirstEventMS }, csv: func(s *recordScan) string { return strconv.FormatInt(s.row.FirstEventMS, 10) }},
+	{name: "queue_ms", scan: func(s *recordScan) any { return &s.row.QueueMS }, csv: func(s *recordScan) string { return strconv.FormatInt(s.row.QueueMS, 10) }},
+	{name: "input_tokens", scan: func(s *recordScan) any { return &s.row.InputTokens }, csv: func(s *recordScan) string { return strconv.FormatInt(s.row.InputTokens, 10) }},
+	{name: "cached_tokens", scan: func(s *recordScan) any { return &s.row.CachedTokens }, csv: func(s *recordScan) string { return strconv.FormatInt(s.row.CachedTokens, 10) }},
+	{name: "reasoning_tokens", scan: func(s *recordScan) any { return &s.row.ReasoningTokens }, csv: func(s *recordScan) string { return strconv.FormatInt(s.row.ReasoningTokens, 10) }},
+	{name: "reply_tokens", scan: func(s *recordScan) any { return &s.row.ReplyTokens }, csv: func(s *recordScan) string { return strconv.FormatInt(s.row.ReplyTokens, 10) }},
+	{name: "tool_calls", scan: func(s *recordScan) any { return &s.row.ToolCalls }, csv: func(s *recordScan) string { return strconv.Itoa(s.row.ToolCalls) }},
+	{name: "cost_usd", scan: func(s *recordScan) any { return &s.costUSD }, csv: func(s *recordScan) string {
+		if !s.costUSD.Valid {
+			return ""
+		}
+		return strconv.FormatFloat(s.costUSD.Float64, 'f', -1, 64)
+	}},
+	{name: "error", scan: func(s *recordScan) any { return &s.row.Error }, csv: func(s *recordScan) string { return csvText(s.row.Error) }},
+	{name: "attempts", scan: func(s *recordScan) any { return &s.attempts }, csv: func(s *recordScan) string {
+		if s.attempts == "" {
+			return "[]"
+		}
+		return s.attempts
+	}},
+	{name: "first_output_ms", scan: func(s *recordScan) any { return &s.row.FirstOutputMS }, csv: func(s *recordScan) string { return strconv.FormatInt(s.row.FirstOutputMS, 10) }},
+}
+
+// csvHeader 与 rowColumns 由 recordColumns 派生，保持列名与顺序唯一来源
+var (
+	csvHeader  = buildCSVHeader()
+	rowColumns = strings.Join(csvHeader, ", ")
+)
+
+func buildCSVHeader() []string {
+	header := make([]string, len(recordColumns))
+	for i, col := range recordColumns {
+		header[i] = col.name
+	}
+	return header
+}
+
+func (s *recordScan) targets() []any {
+	dest := make([]any, len(recordColumns))
+	for i, col := range recordColumns {
+		dest[i] = col.scan(s)
+	}
+	return dest
+}
 
 // Cursor 是请求记录的分页位置，下一页从该记录之后的更早记录开始
 type Cursor struct {
@@ -120,9 +201,6 @@ func (store *Store) Records(ctx context.Context, query RecordQuery) ([]Row, *Cur
 	return items, &Cursor{Time: last.Time, ID: last.ID}, nil
 }
 
-// csvHeader 是导出文件的列名
-var csvHeader = strings.Fields(strings.ReplaceAll(rowColumns, ",", " "))
-
 // csvText 为可能被电子表格当作公式的文本加单引号前缀
 func csvText(value string) string {
 	if value != "" && strings.ContainsRune("=+-@\t\r", rune(value[0])) {
@@ -145,32 +223,18 @@ func (store *Store) ExportRecords(ctx context.Context, query RecordQuery, output
 	if err := writer.Write(csvHeader); err != nil {
 		return errors.Join(err, rows.Close())
 	}
-	integer := func(value int64) string { return strconv.FormatInt(value, 10) }
-	costText := func(value *float64) string {
-		if value == nil {
-			return ""
-		}
-		return strconv.FormatFloat(*value, 'f', -1, 64)
-	}
+	line := make([]string, len(recordColumns))
+	var scan recordScan
+	dest := scan.targets()
 	for rows.Next() {
-		row, err := scanRow(rows)
-		if err != nil {
+		scan = recordScan{}
+		if err := rows.Scan(dest...); err != nil {
 			return errors.Join(err, rows.Close())
 		}
-		attempts, err := json.Marshal(row.Attempts)
-		if err != nil {
-			return errors.Join(err, rows.Close())
+		for i, col := range recordColumns {
+			line[i] = col.csv(&scan)
 		}
-		if err := writer.Write([]string{
-			row.ID, row.Time.Format(time.RFC3339Nano), csvText(row.ClientRequestID), csvText(row.ResponseID), row.Protocol,
-			csvText(row.Path), csvText(row.APIKey), row.ClientIP, csvText(row.UserAgent), strconv.FormatBool(row.Stream),
-			csvText(row.Model), csvText(row.UpstreamModel), csvText(row.ModelVersion), csvText(row.RequestType), row.PromptTier,
-			csvText(row.CascadeID), strconv.Itoa(row.StepIndex), csvText(row.Account), row.QuotaGroup, strconv.Itoa(row.Status),
-			row.State, row.ErrorPhase, strconv.Itoa(row.UpstreamStatus), csvText(row.ErrorCode), integer(row.DurationMS),
-			integer(row.FirstEventMS), integer(row.QueueMS), integer(row.InputTokens), integer(row.CachedTokens),
-			integer(row.ReasoningTokens), integer(row.ReplyTokens), strconv.Itoa(row.ToolCalls), costText(row.CostUSD), csvText(row.Error), string(attempts),
-			integer(row.FirstOutputMS),
-		}); err != nil {
+		if err := writer.Write(line); err != nil {
 			return errors.Join(err, rows.Close())
 		}
 	}
@@ -239,23 +303,15 @@ func scanBody(rows *sql.Rows) (Body, error) {
 	return body, err
 }
 
-// scanRow 读取 rowColumns 对应的一行
+// scanRow 读取 recordColumns 对应的一行
 func scanRow(rows *sql.Rows) (Row, error) {
-	var row Row
-	var at int64
-	var attempts string
-	var costUSD sql.NullFloat64
-	err := rows.Scan(&row.ID, &at, &row.ClientRequestID, &row.ResponseID, &row.Protocol, &row.Path, &row.APIKey, &row.ClientIP,
-		&row.UserAgent, &row.Stream, &row.Model, &row.UpstreamModel, &row.ModelVersion, &row.RequestType, &row.PromptTier,
-		&row.CascadeID, &row.StepIndex, &row.Account, &row.QuotaGroup, &row.Status, &row.State, &row.ErrorPhase,
-		&row.UpstreamStatus, &row.ErrorCode, &row.DurationMS, &row.FirstEventMS, &row.QueueMS, &row.InputTokens,
-		&row.CachedTokens, &row.ReasoningTokens, &row.ReplyTokens, &row.ToolCalls, &costUSD, &row.Error, &attempts, &row.FirstOutputMS)
-	if err != nil {
+	var scan recordScan
+	if err := rows.Scan(scan.targets()...); err != nil {
 		return Row{}, err
 	}
-	row.Time = time.UnixMilli(at).UTC()
-	if costUSD.Valid {
-		row.CostUSD = &costUSD.Float64
+	scan.row.Time = time.UnixMilli(scan.at).UTC()
+	if scan.costUSD.Valid {
+		scan.row.CostUSD = &scan.costUSD.Float64
 	}
-	return row, json.Unmarshal([]byte(attempts), &row.Attempts)
+	return scan.row, json.Unmarshal([]byte(scan.attempts), &scan.row.Attempts)
 }

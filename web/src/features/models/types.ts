@@ -12,6 +12,8 @@ export interface Model {
   thinking_levels?: string[]
   default_thinking_level?: string
   accounts: number
+  // pricing 是每百万 token 的美元单价，价目表中没有该模型时为 null，单账户目录不带这一项
+  pricing?: { input: number; cached: number; output: number } | null
 }
 
 // ModelKind 是模型的用途：对话、生图、语音转写或代码补全

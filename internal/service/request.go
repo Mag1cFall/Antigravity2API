@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
+	"image/png"
 	"net/http"
 	"regexp"
 	"slices"
 	"strings"
 
+	"golang.org/x/image/bmp"
 	"golang.org/x/image/draw"
 
 	"github.com/Mag1cFall/Antigravity2API/internal/antigravity"
@@ -81,7 +83,7 @@ func prepare(request antigravity.GenerateRequest, model antigravity.CatalogModel
 // claudeImageSide 是 Claude 族图片单边的像素上限，上限见 docs/protocol.md 的兼容改写表
 const claudeImageSide = 8000
 
-// fitClaudeImages 把消息与工具结果中单边超过 claudeImageSide 的图片按原宽高比缩小到该上限并编码为 JPEG；不能解码的图片原样保留
+// fitClaudeImages 把消息与工具结果中的图片改为 Claude 族接受的形式：image/jpg 写成 image/jpeg，BMP 转为 PNG，单边超过 claudeImageSide 的按原宽高比缩小到该上限并编码为 JPEG；不能解码的图片原样保留
 func fitClaudeImages(contents []antigravity.Content) {
 	var fit func(parts []antigravity.Part) []antigravity.Part
 	fit = func(parts []antigravity.Part) []antigravity.Part {
@@ -92,7 +94,7 @@ func fitClaudeImages(contents []antigravity.Content) {
 				parts[index].FunctionResult = &result
 			}
 			if part.InlineData != nil && strings.HasPrefix(part.InlineData.MIME, "image/") {
-				parts[index].InlineData = fitImage(part.InlineData)
+				parts[index].InlineData = fitImage(claudeImageType(part.InlineData))
 			}
 		}
 		return parts
@@ -100,6 +102,25 @@ func fitClaudeImages(contents []antigravity.Content) {
 	for index := range contents {
 		contents[index].Parts = fit(contents[index].Parts)
 	}
+}
+
+// claudeImageType 把 Claude 族不接受的图片类型改为接受的类型：image/jpg 与 image/pjpeg 写成 image/jpeg，BMP 解码后以 PNG 编码；Claude 族接受 image/jpeg、image/png、image/gif 与 image/webp
+func claudeImageType(blob *antigravity.Blob) *antigravity.Blob {
+	switch strings.ToLower(blob.MIME) {
+	case "image/jpg", "image/pjpeg":
+		return &antigravity.Blob{MIME: "image/jpeg", Data: blob.Data}
+	case "image/bmp", "image/x-bmp", "image/x-ms-bmp":
+		decoded, err := bmp.Decode(bytes.NewReader(blob.Data))
+		if err != nil {
+			return blob
+		}
+		var encoded bytes.Buffer
+		if err := png.Encode(&encoded, decoded); err != nil {
+			return blob
+		}
+		return &antigravity.Blob{MIME: "image/png", Data: encoded.Bytes()}
+	}
+	return blob
 }
 
 // fitImage 返回单边不超过 claudeImageSide 的图片：已满足时为原图，否则在白底上按原宽高比缩小后以 JPEG 编码
@@ -240,7 +261,7 @@ func signReply(parts []antigravity.Part, signature string) []antigravity.Part {
 	return parts
 }
 
-// normalizeTurns 把末尾连续 assistant 轮改写为系统指令中的续写前缀，GPT-OSS 接受以 model 轮结尾时原样发送；没有对话内容时以客户端系统提示作为 user 轮
+// normalizeTurns 把末尾连续 assistant 轮改写为系统指令中的续写前缀，GPT-OSS 接受以 model 轮结尾时原样发送；没有对话内容时以客户端系统提示作为 user 轮；以带函数调用的 assistant 轮开头时在前面补一个 user 轮，上游要求函数调用轮紧跟 user 轮或函数结果轮
 func normalizeTurns(request antigravity.GenerateRequest, model antigravity.CatalogModel) (antigravity.GenerateRequest, error) {
 	if model.ModelProvider != antigravity.ProviderOpenAI {
 		tail := len(request.Contents)
@@ -258,6 +279,9 @@ func normalizeTurns(request antigravity.GenerateRequest, model antigravity.Catal
 		}
 		request.Contents = []antigravity.Content{{Role: antigravity.RoleUser, Parts: []antigravity.Part{{Text: request.System}}}}
 		request.System = ""
+	}
+	if first := request.Contents[0]; first.Role == antigravity.RoleAssistant && slices.ContainsFunc(first.Parts, func(part antigravity.Part) bool { return part.FunctionCall != nil }) {
+		request.Contents = append([]antigravity.Content{{Role: antigravity.RoleUser, Parts: []antigravity.Part{{Text: "Continue."}}}}, request.Contents...)
 	}
 	return request, nil
 }

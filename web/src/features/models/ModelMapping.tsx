@@ -5,6 +5,7 @@ import { flushSync } from 'react-dom'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { LeaveGuard } from '@/components/ui/leave-guard'
 import { Select } from '@/components/ui/select'
 import { ErrorState, Loading } from '@/components/ui/states'
 import { toast } from '@/components/ui/toast'
@@ -57,6 +58,7 @@ function MappingEditor({ saved, targets }: { saved: Mapping[]; targets: string[]
   }
   return (
     <div className="flex flex-col gap-4">
+      <LeaveGuard dirty={dirty} />
       {rows.length === 0 ? (
         <p className="text-sm text-foreground-muted">{m.mappingEmpty}</p>
       ) : (

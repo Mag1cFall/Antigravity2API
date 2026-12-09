@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -29,6 +30,9 @@ const CrashFileName = "crash.log"
 
 // crashMarker 是每次启动时写入崩溃文件的分隔行的开头，其后为启动时刻
 const crashMarker = "=== start "
+
+// crashMaxBytes 是崩溃文件保留的最大字节数，超出时启动阶段截留末尾
+const crashMaxBytes = 1 << 20
 
 // requestIDKey 是请求 ID 在 context 中的键
 type requestIDKey struct{}
@@ -69,6 +73,9 @@ func New(dir, level, format string, file bool, maxTotalMB int) (*Logger, error) 
 		return nil, fmt.Errorf("创建日志目录: %w", err)
 	}
 	logger.crashed = lastCrash(logger.CrashPath())
+	if err := trimCrashFile(logger.CrashPath()); err != nil {
+		return nil, fmt.Errorf("整理崩溃文件: %w", err)
+	}
 	crash, err := os.OpenFile(logger.CrashPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("打开崩溃文件: %w", err)
@@ -94,9 +101,9 @@ func (l *Logger) Crashed() string {
 	return l.crashed
 }
 
-// lastCrash 返回崩溃文件中最后一个启动分隔行之后的第一行非空内容，没有分隔行或分隔行之后没有内容时为空
+// lastCrash 返回崩溃文件末尾最后一个启动分隔行之后的第一行非空内容，没有分隔行或分隔行之后没有内容时为空
 func lastCrash(path string) string {
-	data, err := os.ReadFile(path)
+	data, err := readTail(path, crashMaxBytes)
 	index := bytes.LastIndex(data, []byte(crashMarker))
 	if err != nil || index < 0 {
 		return ""
@@ -108,6 +115,47 @@ func lastCrash(path string) string {
 		}
 	}
 	return ""
+}
+
+// readTail 读取文件末尾至多 limit 字节
+func readTail(path string, limit int64) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if size := info.Size(); size > limit {
+		if _, err := file.Seek(size-limit, io.SeekStart); err != nil {
+			return nil, err
+		}
+	}
+	return io.ReadAll(file)
+}
+
+// trimCrashFile 在崩溃文件超过 crashMaxBytes 时只保留末尾至多一半的完整行
+func trimCrashFile(path string) error {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) || err != nil && os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Size() <= crashMaxBytes {
+		return nil
+	}
+	data, err := readTail(path, crashMaxBytes/2)
+	if err != nil {
+		return err
+	}
+	if _, rest, found := bytes.Cut(data, []byte("\n")); found {
+		data = rest
+	}
+	return os.WriteFile(path, data, 0o644)
 }
 
 // Handler 返回按当前格式输出并附带 context 中请求 ID 的 slog 处理器
@@ -150,6 +198,7 @@ func (l *Logger) SetFile(enabled bool, maxTotalMB int) error {
 		MaxSize:    config.LogFileMB,
 		MaxBackups: maxTotalMB/config.LogFileMB - 1,
 		LocalTime:  true,
+		Compress:   true,
 	}
 	return nil
 }

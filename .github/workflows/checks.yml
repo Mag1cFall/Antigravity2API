@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
   workflow_call:
+    inputs:
+      reuse-web:
+        description: 为 true 时取调用方已上传的 webui 产物，不再构建前端
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,6 +27,7 @@ env:
 
 jobs:
   web:
+    if: ${{ !inputs.reuse-web }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -66,6 +72,7 @@ jobs:
 
   checks:
     needs: web
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     strategy:
       matrix:

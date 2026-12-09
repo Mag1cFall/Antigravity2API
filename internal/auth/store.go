@@ -45,6 +45,8 @@ type Account struct {
 	// WIFProvider 为企业账户 WIF 登录的 provider 名，以 Google 账户登录的企业账户为空
 	WIFProvider string `json:"wif_provider,omitempty"`
 	Enabled     bool   `json:"enabled"`
+	// DisabledReason 为服务按上游答复停用账户的原因，含上游说明；手动启用或停用时清空
+	DisabledReason string `json:"disabled_reason,omitempty"`
 	// Priority 为调度优先级，越大越先使用，默认 0
 	Priority int       `json:"priority,omitempty"`
 	AddedAt  time.Time `json:"added_at"`
@@ -56,13 +58,15 @@ type Account struct {
 	CreditMinimum string `json:"credit_minimum,omitempty"`
 }
 
-// Rank 返回账户套餐的等级：Ultra 为 2，Pro 为 1，其余为 0，有付费套餐时按付费套餐判断，与管理端套餐徽标一致
+// Rank 返回账户套餐的等级：Ultra 为 3，Pro 为 2，Plus 为 1，其余为 0，有付费套餐时按付费套餐判断，与管理端套餐徽标一致
 func (a Account) Rank() int {
 	tier := strings.ToLower(cmp.Or(a.PaidTier, a.Tier))
 	switch {
 	case strings.Contains(tier, "ultra"):
-		return 2
+		return 3
 	case strings.Contains(tier, "pro"):
+		return 2
+	case strings.Contains(tier, "plus"):
 		return 1
 	}
 	return 0
@@ -102,6 +106,12 @@ func Open(dir string, proxy antigravity.Proxy) (*Store, error) {
 		if err := readJSON(filepath.Join(dir, entry.Name(), tokenFile), &token); err != nil {
 			return nil, err
 		}
+		if normalized, changed := account.Device.Normalize(account.Region); changed {
+			account.Device = normalized
+			if err := writeJSON(filepath.Join(dir, entry.Name(), accountFile), &account); err != nil {
+				return nil, err
+			}
+		}
 		store.accounts[account.ID] = account
 		store.tokens[account.ID] = &token
 	}
@@ -130,6 +140,10 @@ func (s *Store) Sync() (bool, error) {
 		}
 		if current, ok := s.tokens[account.ID]; ok && current.RefreshToken == token.RefreshToken {
 			continue
+		}
+		if normalized, changed := account.Device.Normalize(account.Region); changed {
+			account.Device = normalized
+			_ = writeJSON(filepath.Join(s.dir, entry.Name(), accountFile), &account)
 		}
 		s.accounts[account.ID], s.tokens[account.ID] = account, &token
 		changed = true
@@ -287,6 +301,9 @@ func (s *Store) add(ctx context.Context, token *oauth2.Token, from identity, pro
 	account := Account{ID: email, Email: email, Device: profile, Enabled: true, AddedAt: time.Now()}
 	if existing, ok := s.accounts[email]; ok {
 		account = existing
+		if normalized, changed := account.Device.Normalize(account.Region); changed {
+			account.Device = normalized
+		}
 		if s.tokens[email].RefreshToken != token.RefreshToken {
 			account.Project = ""
 		}

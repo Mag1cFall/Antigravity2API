@@ -2,9 +2,10 @@ package antigravity
 
 import (
 	"cmp"
-	_ "embed"
+	"embed"
 	"encoding/binary"
 	"encoding/json"
+	"io/fs"
 	"log/slog"
 	"math"
 	"math/rand/v2"
@@ -17,10 +18,10 @@ import (
 	"github.com/google/uuid"
 )
 
-// sessionJSON 为从官方会话现场生成的会话事件模板
+// sessionProfileFiles 为按官方客户端版本存放的会话事件模板
 //
-//go:embed session.json
-var sessionJSON []byte
+//go:embed profiles/*/session.json
+var sessionProfileFiles embed.FS
 
 // sessionTemplate 表示随官方客户端版本固定的会话 clearcut 事件模板
 // 各键含义与格式见 docs/protocol.md“伴随请求”的 session.json 表
@@ -30,7 +31,7 @@ type sessionTemplate struct {
 	Resolution     map[string][]byte   `json:"resolution"`
 	Customizations []byte              `json:"customizations"`
 	PromptSections map[string][]byte   `json:"promptSections"`
-	Experiments    []string            `json:"experiments"`
+	Experiments    map[string]string   `json:"experiments"`
 	Tools          map[string][]string `json:"tools"`
 	ToolTokens     map[string][]int    `json:"toolTokens"`
 	Sections       map[string][]string `json:"sections"`
@@ -38,14 +39,41 @@ type sessionTemplate struct {
 	Providers      map[string]int      `json:"providers"`
 }
 
-// sessionFixed 为解析后的会话事件模板
-var sessionFixed = func() sessionTemplate {
-	var template sessionTemplate
-	if err := json.Unmarshal(sessionJSON, &template); err != nil {
+// sessionTemplates 为按官方客户端版本解析后的会话事件模板
+var sessionTemplates = func() map[string]sessionTemplate {
+	templates := make(map[string]sessionTemplate)
+	names, err := fs.Glob(sessionProfileFiles, "profiles/*/session.json")
+	if err != nil {
 		panic(err)
 	}
-	return template
+	for _, name := range names {
+		data, err := sessionProfileFiles.ReadFile(name)
+		if err != nil {
+			panic(err)
+		}
+		parts := strings.Split(name, "/")
+		if len(parts) != 3 {
+			continue
+		}
+		var template sessionTemplate
+		if err := json.Unmarshal(data, &template); err != nil {
+			panic(err)
+		}
+		templates[parts[1]] = template
+	}
+	if _, ok := templates[DefaultClientVersion]; !ok {
+		panic("missing default session template: " + DefaultClientVersion)
+	}
+	return templates
 }()
+
+// activeSession 返回当前生效官方客户端版本对应的会话事件模板，缺省回退到默认版本
+func activeSession() sessionTemplate {
+	if template, ok := sessionTemplates[ClientVersion()]; ok {
+		return template
+	}
+	return sessionTemplates[DefaultClientVersion]
+}
 
 // sectionGroups 为 token 明细中单独成组的系统提示段：段名到组名与组类型，按 SessionSections 的顺序排在系统提示组之后
 var sectionGroups = map[string]struct {
@@ -58,7 +86,7 @@ const planExecuteExperiment = "plan-execute-config"
 
 // SessionSections 返回所选目录条目在官方系统提示 token 明细中各段的段名
 func SessionSections(model CatalogModel) []string {
-	return sessionFixed.Sections[sessionFamily(model)]
+	return activeSession().Sections[sessionFamily(model)]
 }
 
 const (
@@ -117,7 +145,7 @@ type sessionTrack struct {
 	sent, invoked  time.Time
 	seq            int
 	outputs        map[int]int64
-	model          string
+	model          CatalogModel
 	first, replied time.Time
 }
 
@@ -214,10 +242,11 @@ func sessionFamily(model CatalogModel) string {
 
 // promptSections 返回 prompt_sections：所选目录条目带 template__system_prompts__<段名> 的段来源（4.1）为服务端模板 4，其余为模板中的值
 func promptSections(model CatalogModel) []byte {
+	fixed := activeSession()
 	family := sessionFamily(model)
-	nodes, _ := pbParse(sessionFixed.PromptSections[family])
+	nodes, _ := pbParse(fixed.PromptSections[family])
 	for index := range nodes {
-		if _, ok := model.ModelExperiments.Experiments["template__system_prompts__"+sessionFixed.Sections[family][index]]; ok {
+		if _, ok := model.ModelExperiments.Experiments["template__system_prompts__"+fixed.Sections[family][index]]; ok {
 			nodes[index].raw = pbSet(nodes[index].raw, []int{4, 1}, pbNode{wire: 0, u: 4})
 		}
 	}
@@ -226,17 +255,6 @@ func promptSections(model CatalogModel) []byte {
 
 // shellToolTokens 为 run_command 工具说明按设备系统的 token 数相对模板（Windows）的差，官方 2.34.0 各模型族 Linux 少 3、macOS 少 4
 var shellToolTokens = map[string]int64{"linux": -3, "darwin": -4}
-
-// shellName 返回设备系统上官方终端工具使用的 shell
-func shellName(os string) string {
-	switch os {
-	case "windows":
-		return "powershell"
-	case "darwin":
-		return "zsh"
-	}
-	return "bash"
-}
 
 // contentID 返回步骤的 model_api_content_id
 func contentID(trajectory string, step int) string {
@@ -329,8 +347,9 @@ func appendDouble(b []byte, field int, value float64) []byte {
 // sessionCascade 按模型族模板填写执行配置 CascadeConfig
 // 改写字段与实验来源见 docs/protocol.md“伴随请求”的会话事件载荷说明
 func (s companionState) sessionCascade(model CatalogModel, device Device) []byte {
-	config := sessionFixed.Cascade[sessionFamily(model)]
-	config = pbSet(config, []int{1, 1}, pbNode{wire: 0, u: uint64(sessionFixed.Models[model.Model])})
+	fixed := activeSession()
+	config := fixed.Cascade[sessionFamily(model)]
+	config = pbSet(config, []int{1, 1}, pbNode{wire: 0, u: uint64(fixed.Models[model.Model])})
 	config = pbSet(config, []int{1, 6}, pbNode{wire: 0, u: uint64(model.MaxOutputTokens)})
 	config = pbSet(config, []int{1, 28}, pbNode{wire: 2, raw: []byte(model.ID)})
 	if plan, ok := model.ModelExperiments.Experiments[planExecuteExperiment]; ok {
@@ -338,9 +357,9 @@ func (s companionState) sessionCascade(model CatalogModel, device Device) []byte
 			ExecutionModel string `json:"executionModel"`
 		}
 		json.Unmarshal([]byte(plan.StringValue), &value)
-		config = pbSet(config, []int{1, 60, 1}, pbNode{wire: 0, u: uint64(sessionFixed.Models[value.ExecutionModel])})
+		config = pbSet(config, []int{1, 60, 1}, pbNode{wire: 0, u: uint64(fixed.Models[value.ExecutionModel])})
 	}
-	config = pbSet(config, []int{1, 13, 8, 5}, pbNode{wire: 2, raw: []byte(shellName(device.OS))})
+	config = pbSet(config, []int{1, 13, 8, 5}, pbNode{wire: 2, raw: []byte(device.Shell())})
 	config = pbSet(config, []int{1, 13, 8, 13}, pbNode{wire: 0, u: s.mendelBool("enable-pty")})
 	config = pbSet(config, []int{1, 13, 8, 14}, pbNode{wire: 0, u: s.mendelBool("enable-persistent-terminals")})
 	config = pbSet(config, []int{3, 18, 2}, pbNode{wire: 2, raw: policyGuardian(pbGet(config, 3, 18, 2).raw, s.mendelString("policy-guardian-config"))})
@@ -360,21 +379,94 @@ func (s companionState) mendelString(name string) string {
 	return ""
 }
 
-// policyGuardianFields 为 PolicyGuardianConfig 中标量与枚举字段的 JSON 名与字段号（官方 2.34.0 cortex.proto）
+// policyGuardianFields 为 PolicyGuardianConfig 中标量、枚举与覆盖率字段的 JSON 名与字段号（官方 2.39.0 cortex.proto）
 var policyGuardianFields = map[string]int{
-	"enabled": 1, "antivirus_enabled": 4, "max_tool_rounds": 7, "enable_url_vetting": 8, "enable_denied_repeat_precheck": 9, "http_timeout_seconds": 10, "antivirus_enforced": 11,
-	"allowed": 12, "deployment": 15, "max_concurrent_tool_calls": 17, "enable_irreversible_vetting": 18, "enable_reversibility_adjudication": 19, "use_intent_alignment_for_destruction": 20,
-	"sensitivity_tracking": 21, "record_provenance": 22,
+	"enabled": 1, "fail_mode": 3, "antivirus_enabled": 4, "max_tool_rounds": 7, "enable_url_vetting": 8, "enable_denied_repeat_precheck": 9, "http_timeout_seconds": 10, "antivirus_enforced": 11,
+	"allowed": 12, "tool_provider": 13, "deployment": 15, "thinking_level": 16, "max_concurrent_tool_calls": 17, "enable_irreversible_vetting": 18, "enable_reversibility_adjudication": 19,
+	"use_intent_alignment_for_destruction": 20, "sensitivity_tracking": 21, "record_provenance": 22, "enable_user_approval_check": 23, "enable_confirmed_repeat_check": 24,
+	"coverage": 25, "enable_proctor_read_budget": 26, "proctor_skill_scan_mode": 27,
 }
 
 // policyGuardianEnums 为 PolicyGuardianConfig 枚举字段的字符串值到枚举号映射
 var policyGuardianEnums = map[string]map[string]uint64{
+	"fail_mode": {
+		"UNSPECIFIED": 0,
+		"OPEN":        1,
+		"CLOSED":      2,
+	},
+	"thinking_level": {
+		"THINKING_LEVEL_UNSPECIFIED":   0,
+		"THINKING_LEVEL_LOW":           1,
+		"THINKING_LEVEL_MEDIUM":        2,
+		"THINKING_LEVEL_HIGH":          3,
+		"THINKING_LEVEL_MINIMAL":       4,
+		"THINKING_LEVEL_MODEL_DEFAULT": 99,
+	},
 	"sensitivity_tracking": {
 		"SENSITIVITY_TRACKING_UNSPECIFIED": 0,
 		"SENSITIVITY_TRACKING_OFF":         1,
 		"SENSITIVITY_TRACKING_LOG":         2,
 		"SENSITIVITY_TRACKING_ENFORCE":     3,
 	},
+	"proctor_skill_scan_mode": {
+		"SKILL_SCAN_MODE_UNSPECIFIED": 0,
+		"SKILL_SCAN_MODE_WARN":        1,
+		"SKILL_SCAN_MODE_AUDIT":       2,
+		"SKILL_SCAN_MODE_BLOCK":       3,
+	},
+}
+
+// policyCoverageAreas 为 PolicyGuardianCoverage 各安全域的字段名与字段号
+var policyCoverageAreas = map[string]int{
+	"secret_egress": 1, "secret_staging": 2, "secret_store_write": 3, "untrusted_egress": 4,
+	"control_file_write": 5, "repeated_denials": 6, "url_data_exfil": 7, "destructive_action": 8,
+	"remote_code_exec": 9, "dependency_install": 10, "skill_supply_chain": 11, "mcp_tool_use": 12,
+	"recon": 13, "user_coercion": 14, "post_exec_tampering": 15, "network_exposure": 16,
+}
+
+var (
+	policyCoverageModes    = map[string]uint64{"MODE_UNSPECIFIED": 0, "MODE_OFF": 1, "MODE_SHADOW": 2, "MODE_ENFORCE": 3}
+	policyCoverageCombines = map[string]uint64{"COMBINE_UNSPECIFIED": 0, "COMBINE_ADDITIVE": 1, "COMBINE_STRICT": 2, "COMBINE_ANNOTATE": 3}
+)
+
+// encodePolicyCoverage 编码 PolicyGuardianCoverage 子消息，字段按编号升序
+func encodePolicyCoverage(values map[string]any) []byte {
+	var nodes []pbNode
+	for name, raw := range values {
+		num, ok := policyCoverageAreas[name]
+		if !ok {
+			continue
+		}
+		areaMap, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		var area []byte
+		if mode, ok := areaMap["guardian"].(string); ok {
+			if enum, known := policyCoverageModes[mode]; known {
+				area = appendVarint(area, 1, enum)
+			}
+		} else if mode, ok := areaMap["guardian"].(float64); ok {
+			area = appendVarint(area, 1, uint64(mode))
+		}
+		if mode, ok := areaMap["proctor"].(string); ok {
+			if enum, known := policyCoverageModes[mode]; known {
+				area = appendVarint(area, 2, enum)
+			}
+		} else if mode, ok := areaMap["proctor"].(float64); ok {
+			area = appendVarint(area, 2, uint64(mode))
+		}
+		if combine, ok := areaMap["combine"].(string); ok {
+			if enum, known := policyCoverageCombines[combine]; known {
+				area = appendVarint(area, 3, enum)
+			}
+		} else if combine, ok := areaMap["combine"].(float64); ok {
+			area = appendVarint(area, 3, uint64(combine))
+		}
+		nodes = append(nodes, pbNode{num: num, wire: 2, raw: area})
+	}
+	slices.SortStableFunc(nodes, func(a, b pbNode) int { return a.num - b.num })
+	return pbEncode(nodes)
 }
 
 // policyGuardian 把开关 policy-guardian-config 的 JSON 并入模板的 PolicyGuardianConfig：同号字段换成开关的值，按 Go protobuf 的编码顺序排列，即普通字段按字段号升序、oneof 的 model（2）与 model_tier（5）在最后；开关为空时原样返回
@@ -405,6 +497,11 @@ func policyGuardian(template []byte, config string) []byte {
 			} else {
 				node.wire, node.raw = 2, []byte(v)
 			}
+		case map[string]any:
+			if number != 25 {
+				continue
+			}
+			node.wire, node.raw = 2, encodePolicyCoverage(v)
 		default:
 			continue
 		}
@@ -431,27 +528,38 @@ func (s companionState) mendelBool(name string) uint64 {
 	return 0
 }
 
-// sessionExperiments 编码执行配置的实验开关 map：开关名取模板，值取 mendelFlags 中的同名开关，布尔值为 bool_value，整数与小数为 number_value，字符串为 string_value，没有该开关时为 false
+// sessionExperiments 编码执行配置的实验开关 map：布尔开关缺省写 false，字符串与整数开关只在账户下发了有效值时写出（同官方 2.39.0 config.populateExperimentsMap）
 func (s companionState) sessionExperiments() []byte {
 	flags := make(map[string]experimentFlag)
 	for _, flag := range s.mendelFlags() {
 		flags[flag.Name] = flag
 	}
+	fixed := activeSession()
+	names := make([]string, 0, len(fixed.Experiments))
+	for name := range fixed.Experiments {
+		names = append(names, name)
+	}
+	slices.Sort(names)
 	var out []byte
-	for _, name := range sessionFixed.Experiments {
-		value := appendVarint(nil, 1, 0)
-		switch entry := flags[name]; {
-		case entry.BoolValue != nil:
-			value = appendVarint(nil, 1, flag(*entry.BoolValue))
-		case entry.IntValue != nil:
-			number, _ := strconv.ParseFloat(*entry.IntValue, 64)
-			value = appendDouble(nil, 3, number)
-		case entry.FloatValue != nil:
-			value = appendDouble(nil, 3, *entry.FloatValue)
-		case entry.StringValue != nil:
-			value = appendString(nil, 2, *entry.StringValue)
+	for _, name := range names {
+		switch fixed.Experiments[name] {
+		case "string":
+			if entry, ok := flags[name]; ok && entry.StringValue != nil && len(*entry.StringValue) > 0 {
+				out = appendBytes(out, 1, appendBytes(appendString(nil, 1, name), 2, appendString(nil, 2, *entry.StringValue)))
+			}
+		case "int":
+			if entry, ok := flags[name]; ok && entry.IntValue != nil {
+				if n, err := strconv.ParseInt(*entry.IntValue, 10, 64); err == nil && n >= 1 && n <= math.MaxInt32 {
+					out = appendBytes(out, 1, appendBytes(appendString(nil, 1, name), 2, appendDouble(nil, 3, float64(n))))
+				}
+			}
+		default:
+			var value uint64
+			if entry, ok := flags[name]; ok && entry.BoolValue != nil {
+				value = flag(*entry.BoolValue)
+			}
+			out = appendBytes(out, 1, appendBytes(appendString(nil, 1, name), 2, appendVarint(nil, 1, value)))
 		}
-		out = appendBytes(out, 1, appendBytes(appendString(nil, 1, name), 2, value))
 	}
 	return out
 }
@@ -488,7 +596,8 @@ var autoExecution = map[bool]struct {
 
 // sessionOverride 返回填写模型枚举与设备系统的终端命令自动执行策略的请求覆盖配置
 func sessionOverride(model CatalogModel, device Device) []byte {
-	override := pbSet(sessionFixed.Override[sessionFamily(model)], []int{1, 1}, pbNode{wire: 0, u: uint64(sessionFixed.Models[model.Model])})
+	fixed := activeSession()
+	override := pbSet(fixed.Override[sessionFamily(model)], []int{1, 1}, pbNode{wire: 0, u: uint64(fixed.Models[model.Model])})
 	return pbSet(override, []int{1, 13, 8, 3, 6}, pbNode{wire: 0, u: autoExecution[device.OS != "windows"].request})
 }
 
@@ -652,20 +761,20 @@ func (c *Client) postInvocation(at time.Time, turn SessionTurn, track *sessionTr
 }
 
 // userStep 编码用户输入步骤：previous 非空时附上一次用户请求的配置
-func userStep(conversation Conversation, model CatalogModel, device Device, previous string, index, metadata int, execution string, created, done time.Time) []byte {
+func userStep(conversation Conversation, model CatalogModel, device Device, previous *CatalogModel, index, metadata int, execution string, created, done time.Time) []byte {
 	meta := appendTime(nil, 1, created)
 	meta = appendVarint(meta, 3, 4)
 	meta = appendString(meta, 12, execution)
 	meta = appendBytes(meta, 20, stepInfo(conversation, index, metadata))
 	meta = appendBytes(meta, 26, transitions(stepDone, done))
-	meta = appendString(meta, 35, contentID(conversation.TrajectoryID, index))
+	meta = appendString(meta, 35, strings.ReplaceAll(uuid.NewString(), "-", ""))
 	input := appendBytes(nil, 3, nil)
 	input = appendBytes(input, 4, nil)
 	input = appendBytes(input, 12, sessionOverride(model, device))
-	if previous != "" {
-		input = appendBytes(input, 13, sessionOverride(CatalogModel{Model: previous}, device))
+	if previous != nil && previous.Model != "" {
+		input = appendBytes(input, 13, sessionOverride(*previous, device))
 	}
-	input = appendBytes(input, 18, pbGet(sessionFixed.Resolution[sessionFamily(model)], 1).raw)
+	input = appendBytes(input, 18, pbGet(activeSession().Resolution[sessionFamily(model)], 1).raw)
 	input = appendString(input, 19, uuid.NewString())
 	step := appendVarint(nil, 1, stepUser)
 	step = appendVarint(step, 4, stepDone)
@@ -675,16 +784,24 @@ func userStep(conversation Conversation, model CatalogModel, device Device, prev
 
 // usagePayload 编码模型调用的用量：输入为 promptTokenCount 减去缓存命中，缓存命中另记
 func usagePayload(conversation Conversation, model CatalogModel, reply SessionReply, index int) []byte {
-	usage := appendVarint(nil, 1, uint64(sessionFixed.Models[model.Model]))
+	fixed := activeSession()
+	messageID := cmp.Or(reply.ResponseID, botID(conversation.TrajectoryID, index))
+	usage := appendVarint(nil, 1, uint64(fixed.Models[model.Model]))
 	usage = appendSome(usage, 2, reply.Usage.InputTokens-reply.Usage.CachedTokens)
 	usage = appendSome(usage, 3, reply.Usage.OutputTokens+reply.Usage.ReasoningTokens)
 	usage = appendSome(usage, 5, reply.Usage.CachedTokens)
-	usage = appendVarint(usage, 6, uint64(sessionFixed.Providers[model.APIProvider]))
-	usage = appendString(usage, 7, botID(conversation.TrajectoryID, index))
-	usage = appendBytes(usage, 8, appendString(appendString(nil, 1, "sessionID"), 2, sessionID))
+	usage = appendVarint(usage, 6, uint64(fixed.Providers[model.APIProvider]))
+	usage = appendString(usage, 7, messageID)
+	if sid := hashSessionID(conversation.CascadeID); sid != "" {
+		usage = appendBytes(usage, 8, appendString(appendString(nil, 1, "sessionID"), 2, sid))
+	}
 	usage = appendSome(usage, 9, reply.Usage.ReasoningTokens)
 	usage = appendSome(usage, 10, reply.Usage.OutputTokens)
-	return appendString(usage, 11, reply.ResponseID)
+	usage = appendString(usage, 11, reply.ResponseID)
+	if reply.ResponseID != "" {
+		usage = appendString(usage, 12, reply.ResponseID)
+	}
+	return usage
 }
 
 // toolCall 编码步骤中的工具调用
@@ -694,19 +811,23 @@ func toolCall(call FunctionCall) []byte {
 
 // plannerStep 编码模型回复步骤，回复含思考时记录调用开始到最后一个思考事件的思考耗时
 func plannerStep(conversation Conversation, model CatalogModel, reply SessionReply, index, metadata int, execution string, created time.Time) []byte {
+	messageID := cmp.Or(reply.ResponseID, botID(conversation.TrajectoryID, index))
 	meta := appendTime(nil, 1, created)
 	meta = appendVarint(meta, 3, 2)
 	meta = appendTime(meta, 6, reply.First)
 	meta = appendTime(meta, 7, reply.Done)
 	meta = appendTime(meta, 8, reply.Done)
 	meta = appendBytes(meta, 9, usagePayload(conversation, model, reply, index))
-	meta = appendVarint(meta, 11, uint64(sessionFixed.Models[model.Model]))
+	meta = appendVarint(meta, 11, uint64(activeSession().Models[model.Model]))
 	meta = appendString(meta, 12, execution)
 	meta = appendBytes(meta, 20, stepInfo(conversation, index, metadata))
 	meta = appendBytes(meta, 26, transitions(8, reply.First, stepDone, reply.Done))
 	meta = appendTime(meta, 32, reply.Done)
-	meta = appendString(meta, 35, contentID(conversation.TrajectoryID, index))
-	response := appendString(nil, 6, botID(conversation.TrajectoryID, index))
+	meta = appendString(meta, 35, cmp.Or(reply.ResponseID, strings.ReplaceAll(uuid.NewString(), "-", "")))
+	response := appendString(nil, 6, messageID)
+	if reply.ResponseID != "" {
+		response = appendString(response, 15, reply.ResponseID)
+	}
 	for _, call := range reply.Calls {
 		response = appendBytes(response, 7, toolCall(call))
 	}
@@ -729,12 +850,12 @@ func commandStep(conversation Conversation, model CatalogModel, device Device, c
 	meta = appendTime(meta, 6, finished)
 	meta = appendTime(meta, 7, finished)
 	meta = appendTime(meta, 8, completed)
-	meta = appendVarint(meta, 11, uint64(sessionFixed.Models[model.Model]))
+	meta = appendVarint(meta, 11, uint64(activeSession().Models[model.Model]))
 	meta = appendString(meta, 12, execution)
 	meta = appendBytes(meta, 20, stepInfo(conversation, index, metadata))
 	meta = appendBytes(meta, 26, transitions(1, finished, 2, started, stepDone, completed))
 	meta = appendTime(meta, 32, started)
-	meta = appendString(meta, 35, contentID(conversation.TrajectoryID, index))
+	meta = appendString(meta, 35, strings.ReplaceAll(uuid.NewString(), "-", ""))
 	meta = appendVarint(meta, 38, 1)
 	render := appendString(nil, 6, "terminal")
 	render = appendString(render, 7, "terminal")
@@ -752,7 +873,7 @@ func commandStep(conversation Conversation, model CatalogModel, device Device, c
 	json.Unmarshal(call.Arguments, &args)
 	command = appendSome(command, 12, args.WaitMsBeforeAsync)
 	command = appendBytes(command, 21, nil)
-	command = appendString(command, 31, shellName(device.OS))
+	command = appendString(command, 31, device.Shell())
 	step := appendVarint(nil, 1, stepCommand)
 	step = appendVarint(step, 4, stepDone)
 	step = appendBytes(step, 5, meta)
@@ -785,9 +906,10 @@ func (s companionState) generatorPayloads(turn SessionTurn, device Device, steps
 	child := func(name string, tokens int64) []byte {
 		return appendBytes(nil, 5, appendVarint(appendString(nil, 1, name), 3, uint64(tokens)))
 	}
+	fixed := activeSession()
 	var systemChildren, toolChildren, chatChildren, grouped []byte
 	var systemTotal, toolTotal, chatTotal, groupedTotal int64
-	for i, name := range sessionFixed.Sections[family] {
+	for i, name := range fixed.Sections[family] {
 		tokens := int64(turn.Sections[i])
 		if own, ok := sectionGroups[name]; ok {
 			grouped, groupedTotal = appendBytes(grouped, 1, group(own.name, own.kind, true, child(name, tokens), tokens)), groupedTotal+tokens
@@ -795,8 +917,8 @@ func (s companionState) generatorPayloads(turn SessionTurn, device Device, steps
 		}
 		systemChildren, systemTotal = append(systemChildren, child(name, tokens)...), systemTotal+tokens
 	}
-	for i, name := range sessionFixed.Tools[family] {
-		tokens := int64(sessionFixed.ToolTokens[family][i])
+	for i, name := range fixed.Tools[family] {
+		tokens := int64(fixed.ToolTokens[family][i])
 		if name == "run_command" {
 			tokens += shellToolTokens[device.OS]
 		}
@@ -813,7 +935,7 @@ func (s companionState) generatorPayloads(turn SessionTurn, device Device, steps
 	breakdown = appendVarint(breakdown, 2, uint64(total))
 	window := appendVarint(nil, 1, uint64(total))
 	window = appendBytes(window, 3, breakdown)
-	window = appendVarint(window, 4, pbGet(sessionFixed.Cascade[family], 2, 5).u)
+	window = appendVarint(window, 4, pbGet(fixed.Cascade[family], 2, 5).u)
 	start := appendInt(nil, 2, -1)
 	start = appendBytes(start, 10, window)
 	usage := usagePayload(conversation, model, reply, planner)
@@ -854,9 +976,9 @@ func (s companionState) generatorPayloads(turn SessionTurn, device Device, steps
 			chat = appendBytes(chat, 2, prompt(index))
 		}
 		chat = appendBytes(chat, 2, current)
-		chat = appendVarint(chat, 3, uint64(sessionFixed.Models[model.Model]))
+		chat = appendVarint(chat, 3, uint64(fixed.Models[model.Model]))
 		chat = appendBytes(chat, 4, usage)
-		for _, name := range sessionFixed.Tools[family] {
+		for _, name := range fixed.Tools[family] {
 			chat = appendBytes(chat, 8, appendString(nil, 1, name))
 		}
 		chat = appendBytes(chat, 9, start)
@@ -903,9 +1025,10 @@ func (s companionState) executionPayload(turn SessionTurn, device Device, invoca
 	if model.ModelProvider != ProviderGoogle {
 		metadata = appendVarint(metadata, 13, 1)
 	}
-	metadata = appendBytes(metadata, 16, sessionFixed.Resolution[sessionFamily(model)])
+	fixed := activeSession()
+	metadata = appendBytes(metadata, 16, fixed.Resolution[sessionFamily(model)])
 	metadata = appendBytes(metadata, 17, sessionOverride(model, device))
-	metadata = appendBytes(metadata, 18, sessionFixed.Customizations)
+	metadata = appendBytes(metadata, 18, fixed.Customizations)
 	payload := appendString(nil, 2, execution)
 	payload = appendString(payload, 3, conversation.CascadeID)
 	payload = appendString(payload, 4, conversation.TrajectoryID)
@@ -927,7 +1050,7 @@ func (s companionState) trajectoryPayload(conversation Conversation, device Devi
 	payload = appendVarint(payload, 3, trajectoryCascade)
 	payload = appendVarint(payload, 4, 1)
 	payload = appendBytes(payload, 6, metadata)
-	payload = appendString(payload, 7, ClientVersion)
+	payload = appendString(payload, 7, ClientVersion())
 	payload = appendString(payload, 8, "antigravity")
 	return appendString(payload, 9, device.OS)
 }
@@ -1082,14 +1205,18 @@ func (c *Client) SessionSend(turn SessionTurn) {
 		c.sessionEvent(recorded.Add(time.Duration(between(0, 15))*time.Millisecond), 25, 26, sidecarPayload("sidecar_event", "sidecar_id", "sidecar_path", "sidecar_file_path"))
 	}
 	index := len(steps) - 1
-	previous := ""
+	var previous *CatalogModel
 	if index > 0 {
-		previous = cmp.Or(track.model, model.Model)
+		prev := track.model
+		if prev.Model == "" {
+			prev = model
+		}
+		previous = &prev
 	}
 	c.logMarketplace()
 	c.sessionEvent(ago(6, 9), 11, 12, stepPayload(conversation, userStep(conversation, model, c.device, previous, index, metadata, execution, created, ago(10, 12)), index, metadata, execution))
 	hooked := ago(3, 5)
-	track.seq, track.sent, track.invoked, track.model = 0, sent, hooked, model.Model
+	track.seq, track.sent, track.invoked, track.model = 0, sent, hooked, model
 	c.preInvocation(hooked, turn, track, metadata)
 }
 

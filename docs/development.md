@@ -46,33 +46,35 @@ pnpm run format:check
 | `web-checks` | 前端类型检查、lint 与格式检查 | — |
 | `checks` | `go test` 与 `go vet` 两个并行任务 | — |
 
-`.github/workflows/build.yml` 在推送 `v*` 标签与手动触发时运行，检查通过后构建各平台包：
+`.github/workflows/build.yml` 在推送 `v*` 标签与手动触发时运行，各平台包在前端构建完成后与检查并行构建，检查与全部包都通过后才发布：
 
 | 作业 | 内容 | 产物 |
 | --- | --- | --- |
-| `checks` | 复用 `checks.yml` | `internal/webui/dist` |
+| `web` | 前端构建 | `internal/webui/dist` |
+| `checks` | 依赖 `web`，复用 `checks.yml`（`build-web: false`，取 `web` 的产物） | — |
 | `version` | 解析版本 | — |
 | `headless` | 每个目标一个并行任务交叉编译 | Linux 与 macOS 共 4 个命令行包 |
-| `desktop-windows` | `desktop,production` 构建，GUI 子系统，带图标、清单与版本信息 | `<版本>-windows-amd64.zip` |
+| `desktop-windows` | `desktop,production` 构建，GUI 子系统，`build/windows/syso.sh` 以 binutils 的 windres 生成图标、清单与版本信息资源 | `<版本>-windows-amd64.zip` |
 | `desktop-macos` | arm64 与 amd64 合并为通用二进制，ad-hoc 签名的 `Antigravity2API.app` | `desktop-<版本>-darwin-universal.tar.gz` |
 | `desktop-linux` | amd64 与 arm64，在 Ubuntu 22.04 以 GTK 3 与 WebKitGTK 4.1 构建（glibc 2.35） | `desktop-<版本>-linux-<架构>.tar.gz` |
-| `release` | 推送标签时发布 Release | GitHub Release |
-| `docker` | 依赖 `headless`，以 `target: release` 打包 Linux 镜像按 digest 推送 | `linux/amd64`、`linux/arm64` 镜像 digest |
+| `release` | 依赖 `checks` 与四个打包作业，推送标签时发布 Release | GitHub Release |
+| `docker` | 依赖 `checks` 与 `headless`，以 `target: release` 打包 Linux 镜像按 digest 推送 | `linux/amd64`、`linux/arm64` 镜像 digest |
 | `docker-manifest` | 依赖 `docker`，合并多架构镜像清单并打标签 | `ghcr.io/mag1cfall/antigravity2api` |
 
-- 工具链：全部作业设 `GOTOOLCHAIN=local`；`web` 用 Node.js 22.23.3 与 `web/package.json` 的 `packageManager` 指定的 pnpm 11.10.0；`checks` 用 `go.mod` 的 Go 1.27 运行 `go test`、`go vet` 与构建；四个发布构建作业用最新稳定版 Go；macOS 最低系统版本经 `CGO_CPPFLAGS` 与 `CGO_LDFLAGS` 传入，cgo 保留默认的 `-O2 -g`
+- 工具链：全部作业设 `GOTOOLCHAIN=local`；`web` 用 Node.js 22.23.3 与 `web/package.json` 的 `packageManager` 指定的 pnpm 11.10.0；`checks` 与四个发布构建作业均按 `go.mod` 固定使用 Go 1.27.3（保留扩展 50 ML-DSA 签名算法以对齐官方 2.39.0 ClientHello）；macOS 最低系统版本经 `CGO_CPPFLAGS` 与 `CGO_LDFLAGS` 传入，cgo 保留默认的 `-O2 -g`
 - 编译缓存：各 Go 作业经 `actions/cache` 按作业、Go 版本与 `go.sum` 恢复模块与编译缓存；`checks` 只在 `main` 上保存，各平台构建作业每次结束时保存，`main` 上手动触发保存的缓存可供后续标签构建恢复
 - 包版本：标签构建为标签名，其余构建为提交号前 7 位，用于包名与可执行文件资源；资源与桌面包的数字版本去掉 `v` 与 `-` 之后的部分，非标签构建为 `0.0.0`。程序报告的版本取 Go 构建信息中的模块版本（见[在线更新](#在线更新)）
 - 命令行包：`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`，`CGO_ENABLED=0`、`-trimpath -ldflags='-s -w'`，tar.gz 中只有 `antigravity2api`
-- Windows 包：zip 中只有桌面版 `antigravity2api.exe`（`-H windowsgui`）；带子命令启动时附加启动它的控制台，没有控制台时新建一个，重定向的标准输入输出保持不变
+- Windows 包：zip 中只有桌面版 `antigravity2api.exe`（`-H windowsgui`）；首个参数是子命令时附加启动它的控制台，没有控制台时新建一个，重定向的标准输入输出保持不变；只带 `--listen`、`--hidden` 等启动参数时不打开控制台
 - 桌面包：macOS 为通用 `Antigravity2API.app` 的 tar.gz，Linux 为只含 `antigravity2api` 的 tar.gz
 - 包名：Windows 包与命令行包为 `antigravity2api-<版本>-<系统>-<架构>`，macOS 与 Linux 桌面包为 `antigravity2api-desktop-<版本>-<平台>`
 - Release：标签含 `-` 时标为预发布，说明由 GitHub 生成
 - 镜像：`docker` 以预编译的 `linux/amd64` 与 `linux/arm64` 二进制分别推送 digest，`docker-manifest` 合并为多架构清单并打 Git 标签原文（如 `v0.1.3`），标签不含 `-` 时另推 `latest`
+- Issue 与 PR：`.github/ISSUE_TEMPLATE/` 有问题反馈、功能建议与其他三种模板，不开放空白 Issue，各有一项必填；`issue-limit.yml` 在维护者以外的用户同时打开超过 3 个 Issue 时自动关闭新的并留言说明；`pull_request_template.md` 分改动与验证两节，并列出写给 AI Agent 的修改约束
 - `Dockerfile` 含五个阶段：
   - `web`：`node:22-trixie-slim` 经 corepack 启用 pnpm，复制 `web/` 与 `internal/i18n/messages/` 构建前端
-  - `build`：`golang:1.27-trixie` 以 `CGO_ENABLED=0` 交叉编译二进制（Go 内嵌 `time/tzdata`）
-  - `runtime`：`debian:trixie-slim` 安装 `ca-certificates`，工作目录 `/data`，`LISTEN=0.0.0.0:8017`，暴露 8017，默认命令 `antigravity2api serve`
+  - `build`：`golang:1.27.3-trixie` 以 `CGO_ENABLED=0` 交叉编译二进制（Go 内嵌 `time/tzdata`）
+  - `runtime`：`debian:trixie-slim` 安装 `ca-certificates`，工作目录 `/data`，`LISTEN=0.0.0.0:8017`，暴露 8017，`HEALTHCHECK` 每 30 秒运行 `antigravity2api health`（请求 `GET /health`，返回 `{"status":"ok"}`，不写访问日志），默认命令 `antigravity2api serve`
   - `release`：基于 `runtime`，直接打入 CI `headless` 作业预编译的二进制
   - 默认终段：基于 `runtime`，复制 `build` 阶段的二进制，供本地 `docker build` 源码构建
 
@@ -193,6 +195,8 @@ HTTP 请求
 
 `LISTEN` 的端口被 Windows 保留（监听返回 WSAEACCES 10013，Hyper-V、WSL2 或 Docker 的 WinNAT 保留端口段）时，服务从下一个端口起依次尝试，在第一个可监听的端口上运行并记一条 WARN；`GET /api/status` 的 `listen` 为实际地址、`reserved_listen` 为被保留的配置地址，管理端各页顶部显示两者。
 
+`LISTEN` 的端口已被其他程序占用时，启动失败并提示 `端口 <LISTEN> 已被其他程序占用：关闭占用它的程序，或在 .env 的 LISTEN 中换一个端口`，桌面版以对话框显示同一句话。
+
 `.env` 的解析规则：
 
 | 项 | 规则 |
@@ -203,15 +207,16 @@ HTTP 请求
 | 单引号值 | 原文 |
 | 双引号值 | 按 Go 字符串字面量解码 |
 | 裸值 | 去掉 ` #` 之后的行尾注释 |
-| 列表项（`API_KEYS`、`API_KEY_ACCOUNTS`、`API_KEY_NAMES`、`PROXY`、`PREFER_LOWER_TIER_MODELS`、`FIRST_EVENT_HEDGE_MODELS`、`MODEL_MAPPING`） | 按逗号切分，见表下 |
+| 列表项（`API_KEYS`、`API_KEY_ACCOUNTS`、`API_KEY_NAMES`、`PROXY`、`PREFER_LOWER_TIER_MODELS`、`FIRST_EVENT_HEDGE_MODELS`、`MODEL_MAPPING`、`MODEL_ACCOUNTS`、`HIDE_MODELS`） | 按逗号切分，见表下 |
 | `SYSTEM_PROMPT_TEMPLATE`、`SYSTEM_PROMPT_USER_TEMPLATE`、`REJECTED_RULES` | 解码后的原文，首尾空白与换行保留 |
 | `MODEL_MAPPING` | 每项以最后一个 `:` 分成别名与模型 ID，两边各去掉首尾空白 |
 | `API_KEY_ACCOUNTS` | 每项以最后一个 `:` 分成 API key 与账户，账户以 `\|` 分隔、去重 |
+| `MODEL_ACCOUNTS` | 每项以最后一个 `:` 分成模型 ID 与账户，账户以 `\|` 分隔、去重 |
 | `API_KEY_NAMES` | 每项以最后一个 `:` 分成 API key 与备注名，两边各去掉首尾空白 |
 | `REQUEST_TIMEOUT`、`QUOTA_REFRESH_INTERVAL` | Go 时长，例如 `30s`、`5m`；`QUOTA_REFRESH_INTERVAL` 另接受 `0` |
-| 布尔项（`NONSTREAM_KEEPALIVE`、`FAKE_STREAM`、`WEEKLY_QUOTA_WARMUP`、`LOG_FILE`、`REQUEST_LOG_BODIES`、`ADMIN_AUTH_ENABLED`） | Go `strconv.ParseBool`，见表下 |
-| 整数项（`ACCOUNT_CONCURRENCY`、`QUOTA_RESERVE_PERCENT`、`LOG_MAX_TOTAL_MB`） | 十进制整数，其他值报错 |
-| `MEDIA_OUTPUT`、`FIRST_EVENT_HEDGE`、`LOG_LEVEL`、`LOG_FORMAT` | 去掉首尾空白后转小写 |
+| 布尔项（`HIDE_DOCK_ICON`、`NONSTREAM_KEEPALIVE`、`FAKE_STREAM`、`WEEKLY_QUOTA_WARMUP`、`LOG_FILE`、`REQUEST_LOG_BODIES`、`ADMIN_AUTH_ENABLED`） | Go `strconv.ParseBool`，见表下 |
+| 整数项（`ACCOUNT_CONCURRENCY`、`MAX_ACCOUNT_SWITCHES`、`QUOTA_RESERVE_PERCENT`、`LOG_MAX_TOTAL_MB`） | 十进制整数，其他值报错 |
+| `MEDIA_OUTPUT`、`FIRST_EVENT_HEDGE`、`FIRST_EVENT_TIMEOUT`、`MAX_QUOTA_SWITCHES`、`ACCOUNT_SWITCH_INTERVAL`、`LOG_LEVEL`、`LOG_FORMAT` | 去掉首尾空白后转小写 |
 | 其他文本项 | 去掉首尾空白，大小写敏感 |
 
 - 列表项每项去掉首尾空白，空项忽略；`PROXY` 保存为去掉首尾空白的原文，使用时切分
@@ -224,16 +229,21 @@ HTTP 请求
 | --- | --- |
 | `LISTEN` | `host:port` |
 | `AUTH_DIR`、`RUNTIME_DIR` | 非空 |
+| `CLIENT_VERSION` | `2.39.0`、`2.38.0` |
 | `PROXY` | 带主机的 `http`、`https` 或 `socks5` URL，逗号分隔 |
 | `SYSTEM_PROMPT` | `full`、`medium`、`aggressive`、`custom` |
 | `SYSTEM_PROMPT_TEMPLATE`、`SYSTEM_PROMPT_USER_TEMPLATE` | 能解析的 Go `text/template` 模板，只引用[模板字段](protocol.md#系统提示与-user-轮)中的字段 |
 | `REJECTED_RULES` | 按[规则列表语法](protocol.md#系统提示与-user-轮)能解析，正则能编译 |
 | `MODEL_MAPPING` | 每项为 `别名:模型 ID`，两边非空 |
 | `API_KEY_ACCOUNTS` | 每项为 `API key:账户\|账户`，账户非空 |
+| `MODEL_ACCOUNTS` | 每项为 `模型 ID:账户\|账户`，两边非空 |
 | `API_KEY_NAMES` | 每项为 `API key:备注名`，备注名非空 |
 | `MEDIA_OUTPUT` | `inline`、`url` |
 | `MEDIA_BASE_URL` | 空或带主机的 `http`、`https` URL |
 | `ACCOUNT_CONCURRENCY` | 正整数，没有上限 |
+| `MAX_ACCOUNT_SWITCHES` | 0 或正整数 |
+| `MAX_QUOTA_SWITCHES` | `off`、0 或正整数 |
+| `ACCOUNT_SWITCH_INTERVAL`、`FIRST_EVENT_TIMEOUT` | `off` 或正整数秒 |
 | `ROUTING_STRATEGY` | `round-robin`、`fill-first` |
 | `REQUEST_TIMEOUT` | 正数时长 |
 | `FIRST_EVENT_HEDGE` | `off`、`auto` 或正整数秒 |
@@ -285,12 +295,13 @@ HTTP 请求
 - 账户最少的代理有多个时取列表中靠前的；全部代理不可用时，未绑定的账户在全部代理中取账户最少的
 - 已删除代理上的账户按 ID 字典序依次改绑到账户最少的可用代理
 - 重新均衡：在可用代理（全部不可用时为全部代理）中，反复把账户最多的代理上 ID 字典序最大的账户移到账户最少的代理，直到两者相差不超过一个；账户最多或最少的代理有多个时取列表中靠前的
-- 检测：经代理 GET `https://www.gstatic.com/generate_204`，20 秒内收到任何 HTTP 响应为可用；时机见下表
+- 检测：后台检测连接各代理的端口，连通为可达；真实请求失败过且端口可达的代理，后台检测与 `POST /api/proxies/check` 一样经代理 CONNECT 到 `daily-cloudcode-pa.googleapis.com:443`，同时检查隧道与认证；时机见下表
+- 真实请求经代理的传输层结果同样更新代理状态；真实请求得到的失败（如密码错误的 407、隧道建立后连接中断）由 CONNECT 检测成功或之后成功的请求清除，端口检测不清除
 
 | 检测时机 | 规则 |
 | --- | --- |
 | 服务启动 | 立即检测一次 |
-| 定时 | 启动后每 5 分钟，计时不因其他检测重置 |
+| 有请求选代理 | 有不可用代理且距它上次检测超过 1 分钟时请求一次检测 |
 | 请求出错 | 生成类请求的上游尝试遇到连接错误且客户端未取消时请求一次检测 |
 | 保存设置 | 请求一次检测 |
 | `POST /api/proxies/check` | 在该请求内检测并返回结果 |
@@ -582,20 +593,20 @@ HTTP 请求
 
 | 时机 | 读取的账户 |
 | --- | --- |
-| 定时：服务启动 60 秒后，此后按 `QUOTA_REFRESH_INTERVAL` | 全部账户 |
-| 管理端刷新全部或单个账户 | 所选账户 |
+| 定时：服务启动 60 秒后，此后按 `QUOTA_REFRESH_INTERVAL` | 有活动或冷却已到期的启用账户 |
+| 管理端刷新全部或单个账户 | 刷新全部为启用且未处于暂停失败状态的账户；刷新单个为所选账户 |
 | 生成请求遇到额度耗尽（`QUOTA_EXHAUSTED` 或 `INSUFFICIENT_G1_CREDITS_BALANCE`，图像生成模型除外） | 该账户，后台读取 |
 | 账户初始化后首次成功生成 | 该账户，不先发 `loadCodeAssist` |
 | 周额度唤醒成功 | 该账户 |
 | 手动预热成功 | 该账户 |
 
-- 定时读取从服务启动 60 秒后开始，在每个 `QUOTA_REFRESH_INTERVAL` 周期内按 `QUOTA_REFRESH_INTERVAL / 账户数` 的步长均匀错峰，每次仅读取最久未刷新的 1 个账户，避免多账户同秒并发请求上游；管理端手动刷新全部账户仍并发读取（同时最多 5 个），均与账户池刷新依次进行
+- 定时读取从服务启动 60 秒后开始，在每个 `QUOTA_REFRESH_INTERVAL` 周期内按 `QUOTA_REFRESH_INTERVAL / 账户数` 的步长均匀错峰，每次读取最久未刷新的 1 个账户；跳过停用、待验证（`需要验证：`）、缺少产品许可（`缺少产品许可：`）、`invalid_grant` 与自上次读取额度后一直空闲且无到期耗尽桶的账户（开启 `WEEKLY_QUOTA_WARMUP` 且尚未读过额度的就绪账户除外）；管理端手动刷新全部账户仍并发读取（同时最多 5 个），均与账户池刷新依次进行
 - 运行期修改 `QUOTA_REFRESH_INTERVAL` 最多在 1 分钟内生效；为 0 时不定时读取
-- 每完成一个周期（首轮为全部账户至少读取一次后），依次重新初始化启用中但初始化失败或认证失败的账户（相邻两次间隔 1–3 秒），跳过 `需要验证：` 与 `缺少产品许可：` 两类账户，随后执行周额度唤醒
-- 已初始化的账户经自己的上游客户端读取，其余账户（含停用账户）以保存的 token、设备档案与代理读取；除首次成功生成后的那次外，每次读取先发 `loadCodeAssist`（端点见协议参考“`retrieveUserQuotaSummary` 的发送时机”），读到的状态按“初始化”一节写回
+- 每完成一个周期（首轮为调度列表中的账户各检查一次后），依次重新初始化启用中但初始化失败或认证失败的账户（相邻两次间隔 1–3 秒），跳过 `需要验证：`、`缺少产品许可：` 与 `invalid_grant` 账户，随后执行周额度唤醒
+- 已初始化的账户经自己的上游客户端读取，手动刷新未初始化账户时以保存的 token、设备档案与代理读取；除首次成功生成后的那次外，每次读取先发 `loadCodeAssist`（端点见协议参考“`retrieveUserQuotaSummary` 的发送时机”），读到的状态按“初始化”一节写回
 - 额度保留与展示过滤：每个账户保留最近一次读到的额度摘要及读取时间（刷新账户池时，还没有读取的账户取请求账本中 7 天内最近一次额度快照；冷启动初始化沿用最近一次读取；账户出错或移出调度后仍保留）；账户目录非空时，展示与调度只保留目录中存在对应模型的额度组桶，过滤无对应模型的额度桶；重置时刻已过的额度桶显示为剩余 100%、省略重置时刻，直到下一次读取
 
-周额度唤醒在 `WEEKLY_QUOTA_WARMUP` 开启时、每完成一个定时读取周期后执行，对满足下表全部条件的账户与额度桶各发一次请求：
+周额度唤醒在 `WEEKLY_QUOTA_WARMUP` 开启时、每完成一个定时读取周期后执行，每个周期只唤醒一个账户，对该账户满足下表全部条件的额度桶各发一次请求，其余账户在之后的周期依次唤醒：
 
 | 条件 | 规则 |
 | --- | --- |
@@ -677,7 +688,7 @@ HTTP 请求
 3. 没有候选时：本次请求还没有上游失败则返回 429，`Retry-After` 为该模型最早的恢复时刻；已有上游失败则返回最近一次失败，该模型的账户都在冷却时带上其中最早的恢复时刻作为 `Retry-After`
 4. 会话粘连：同一会话（会话记录的 `cascade_id`）一小时内沿用最近一次成功生成所用的账户，该账户在候选中且有空闲槽位时直接使用，否则按第 5、6 步改选；生成正常结束时把会话绑定到该次尝试的账户，备用请求胜出时绑定备用请求的账户，会话已绑定到更晚开始的成功尝试时不改动；选中绑定的账户时有效期顺延为一小时；粘连每分钟清理一次过期项
 5. 在有空闲槽位的候选中取 `priority` 最大的一组；模型在 `PREFER_LOWER_TIER_MODELS` 中（按目录 ID 或去掉 `-low`、`-medium`、`-high`、`-xhigh` 后缀的族 ID 匹配）时，再取其中套餐等级最低的一组。套餐等级按 `paid_tier`，没有时按 `tier`：ID 含 `ultra` 为 Ultra，含 `pro` 为 Pro，其余为 Free
-6. `fill-first`：其中账户池顺序的第一个；`round-robin`：其中进行中请求最少者，并列时取最近一次被选中最早者（从未被选中的最先），再并列时取账户池顺序靠前者；“被选中”按选中时刻计，会话粘连与第 5、6 步的选中都算一次
+6. `fill-first`：其中账户池顺序的第一个；`round-robin`：其中进行中请求最少者，并列时取最近一次被选中最早者（从未被选中的最先），再并列时取账户池顺序靠前者；“被选中”按选中时刻计，会话粘连与第 5、6 步的选中都算一次；启动时按请求账本 24 小时内各账户最近一次请求的时刻接着轮换
 7. 候选都没有空闲槽位时等待，直到槽位释放或账户池变化后重新选择；等待计入从生成开始的 `REQUEST_TIMEOUT`，超时返回 504 `等待上游超过 REQUEST_TIMEOUT`，客户端断开时停止等待
 
 | 情形 | 状态码 | 消息 |
@@ -685,10 +696,14 @@ HTTP 请求
 | 账户池为空 | 503 | 首行 `没有就绪账户` |
 | 模型只在未就绪账户的目录中 | 503 | 首行 `模型 <名称> 所在的账户尚未就绪` |
 | 模型不存在 | 404 | `模型 <名称> 不在账户目录中` |
+| 模型在 `HIDE_MODELS` 中 | 404 | `Model <模型> is hidden in settings` |
+| 模型绑定的账户都不在 API key 可用的账户中 | 403 | `模型 <模型> 绑定的账户都不在该 API key 可用的账户中` |
 | 周额度唤醒的账户不在账户池 | 503 | `账户 <账户> 未就绪 <原因>` |
 
 - 账户池为空时，首行之后按账户添加顺序每行一个 `<账户>: <原因>`，列出账户库中的全部账户：有失败原因的写原因（含因违反条款、账户受限停用的账户），其余停用的账户写 `已停用`，尚未完成初始化的写 `初始化中`
 - 模型只在未就绪账户的目录中时，首行之后每行一个 `<账户>: <原因>`，列出目录含该模型的已启用未就绪账户，按添加时间排列，没有原因时写 `初始化中`
+- `MODEL_ACCOUNTS` 绑定了账户的模型（按目录 ID 或族 ID 匹配）只在这些账户中选号，与 `API_KEY_ACCOUNTS` 取交集；指定账户的请求不受此限制；生成、生图、转写与 Live 会话同样适用
+- `HIDE_MODELS` 列出的模型（按目录 ID 或族 ID 匹配）与指向它们的 `MODEL_MAPPING` 别名不出现在公开模型目录，管理端模型页照常列出；生成、计数与 Live 请求解析别名与后缀后命中时返回上表的 404
 
 图像、语音转写、Live 会话与 Tab 补全请求按同样的步骤选择账户：
 
@@ -706,19 +721,22 @@ HTTP 请求
 
 - 401：上游返回 401 时丢弃 access token，在同一账户上重发一次；token 端点拒绝刷新时不重发
 - 处理顺序：仍失败时按下表原因处理账户，再决定是否换账户
-- 换号上限：依次尝试可调度账户，每个账户一次，最多 12 个；本次失败为没有恢复时刻的限速 429 时最多 2 个
+- 换号上限：依次尝试可调度账户，每个账户一次，最多 12 个；本次失败为没有恢复时刻的限速 429 时最多 2 个；因额度以外的失败（403、404、5xx、容量不足、连接错误等）换号最多 `MAX_ACCOUNT_SWITCHES` 次（默认 3，`0` 为不换号），生成、生图、转写与 Live 建连共用这一上限，429 与认证失败不计入；因 429 换号最多 `MAX_QUOTA_SWITCHES` 次（默认 `off` 不限，`0` 为不换号），超出后返回最后一次 429
+- 换号间隔：`ACCOUNT_SWITCH_INTERVAL` 不为 `off` 时，生成、生图与转写请求在前一个账户失败后，换到另一个账户前从上次失败起等满间隔再发出请求，同一账户上的重发不等待；等待期间超过 `REQUEST_TIMEOUT` 或客户端断开即结束
+- 首个事件超时：`FIRST_EVENT_TIMEOUT` 不为 `off` 时，生成请求（后台 Responses 除外）的每次尝试（含备用请求）从取得账户起独立计时，到时没有收到首个上游事件就取消这次尝试并换号，计入 `MAX_ACCOUNT_SWITCHES`，不冷却账户；换号用尽或没有可换账户时返回写明 `FIRST_EVENT_TIMEOUT` 的 504；`REQUEST_TIMEOUT` 更早到期时直接结束请求
 - 连接错误再试：发出请求或读取响应头时连接断开、HTTP/2 流被重置等连接错误后，可调度账户都已试过且未达上限时，在最近一次连接错误的账户上再试一次（每个请求最多一次）
 - 结束：失败不换账户、达到换号上限或候选用尽时返回最近一次失败（候选用尽见“选择账户”第 3 步），超过 `REQUEST_TIMEOUT` 返回 504
 - 流中错误：上游流以错误中断时，流式请求在客户端收到首个事件前、非流式请求在生成结束前按原因换账户重新生成
-- 已写出事件与续写：客户端已收到事件后的错误只处理账户、不换号；已收到正文且没有函数调用时，流中断、流尾 5xx 与以 `MALFORMED_FUNCTION_CALL`、`UNEXPECTED_TOOL_CALL`、`MALFORMED_RESPONSE` 结束（Gemini 请求除外）的尝试以已转发的正文作为末尾 assistant 轮续写，优先换到另一个空闲账户，最多 3 次，续写输出接在已转发正文之后，用量为各次之和
+- 已写出内容：客户端已收到事件后的错误只处理账户、不换号；流式客户端已收到正文、媒体或 Chat 的思考（`reasoning_content` 写出后不能撤回）后，流中断、流尾 5xx 与以 `MALFORMED_FUNCTION_CALL`、`UNEXPECTED_TOOL_CALL`、`MALFORMED_RESPONSE` 结束（Gemini 请求除外）的尝试不重新生成，以写明原因的流内错误结束，由客户端按自己的策略重试
+- 输出上限截断：本地按 `max_tokens` 截断时取消上游并以 `MAX_TOKENS` 正常结束，尝试记录没有错误
 
 备用请求（Hedge）：
 
 - 触发条件：模型在 `FIRST_EVENT_HEDGE_MODELS` 中（按目录 ID 或族 ID 匹配）且 `FIRST_EVENT_HEDGE` 不为 `off` 时，原请求从发出起等待首个上游事件达到阈值后发起一个备用请求；后台 Responses（`background: true`）跳过
 - 阈值计算：正整数为固定秒数；`auto` 取该目录模型 24 小时内最近 200 个原请求首字等待的 p95，样本少于 20 个或请求上游正文字节数超过样本正文字节数 p95 时跳过。原请求样本为发出到首个上游事件的时长（被备用请求取代的原请求按已等时长计入，备用请求不计入）；启动时从请求账本补入 24 小时样本（被取代原请求取已等时长，其余取首字耗时减排队，正文字节数取 `request_bytes`）
-- 账户与并发：备用请求直接取空闲槽位，优先用请求可用、尚未尝试且无进行中请求的其他账户，其次用原账户空闲槽位，都没有时每秒再试；全局同时进行的备用请求最多 4 个（一方留作后备期间仍计入）；每个请求最多发起一次，计入换号上限
+- 账户与并发：备用请求直接取空闲槽位，只用请求可用、尚未尝试且无进行中请求的其他账户，不发到原请求所在账户（官方客户端不在同一账户上并发同一会话的生成），没有时每秒再试；全局同时进行的备用请求最多 4 个（一方留作后备期间仍计入）；每个请求最多发起一次，计入换号上限
 - 胜出与接管：先返回首个上游事件的一方继续，另一方留作后备；备用请求胜出或后备方接管时，把胜出/接管方的上游模型、额度组、请求类型、会话 ID、步序与账户写入请求账本
-- 后备结束与切换：继续方开始输出正文或函数调用、或正常结束时，取消后备方上游请求并归还槽位；继续方在给出正文与函数调用前遇到可重试失败或内容策略错误时由后备方接管（其余错误直接返回），仅在连接错误（`status == 0`）时调用账户失败处理触发代理检测，若继续方此前已向客户端写出思考，切换前先发出 `EventRestart`；一方在流开始前失败时处理该账户并继续等待另一方，两方都失败时按后失败的一方换号。账本 `attempts` 以 `hedge` 标记备用请求、`superseded` 标记被取代的一方
+- 后备结束与切换：继续方开始输出正文或函数调用、或正常结束时，取消后备方上游请求并归还槽位；继续方在给出正文与函数调用前遇到可重试失败或内容策略错误时由后备方接管（其余错误直接返回），仅在连接错误（`status == 0`）时调用账户失败处理触发代理检测，若继续方此前已向客户端写出思考，切换前先发出 `EventRestart`；一方在流开始前失败或首个上游事件为错误（如账户受限通知）时按失败原因处理该账户并继续等待另一方，两方都失败时按后失败的一方换号。账本 `attempts` 以 `hedge` 标记备用请求、`superseded` 标记被取代的一方
 
 函数调用暂存与工具约定核对：
 
@@ -730,21 +748,22 @@ HTTP 请求
 重新生成（最多 3 次）：
 
 - 触发范围：客户端尚未收到正文与媒体时（非流式请求在生成结束前均未写出事件），流中断（无 `finishReason`、连接意外结束或重置、HTTP/2 流重置、TLS 记录错误等读取错误）、流尾 5xx、函数调用暂存失败，以及以 `MALFORMED_FUNCTION_CALL`、`UNEXPECTED_TOOL_CALL`、`MALFORMED_RESPONSE` 或无正文/媒体/函数调用的 `STOP` 结束的尝试从头重新生成
-- 选号与用量：流中断重生成时优先选其他空闲账户，无空闲他号时复用原账户；其余原因可再用同一账户。5xx 不冷却账户，网络错误照常请求代理检测；尝试结束前暂存用量与结束事件，已写出的思考保留，被丢弃尝试中上游已给出的用量写入该尝试的 `usage` 并计入记录总量
-- 次数用尽：最后一次仍以 `MALFORMED_FUNCTION_CALL`、`UNEXPECTED_TOOL_CALL` 或 `MALFORMED_RESPONSE` 结束且无函数调用时，Chat、Responses 与 Anthropic 请求以 502 `上游异常结束生成: <原因>` 结束（响应头已写出时为流内错误），Gemini 请求按官方形状以该 `finishReason` 结束；已发出函数调用后流中断的尝试用尽次数时按 `STOP` 写出最后一次函数调用
+- 选号与用量：流中断重生成时优先选其他空闲账户，无空闲他号时复用原账户；其余原因可再用同一账户；重新生成换到其他账户计入换号上限，已达上限时只用原账户。5xx 不冷却账户，网络错误照常请求代理检测；尝试结束前暂存用量与结束事件，已写出的思考保留，被丢弃尝试中上游已给出的用量写入该尝试的 `usage` 并计入记录总量
+- 次数用尽：最后一次仍以 `MALFORMED_FUNCTION_CALL`、`UNEXPECTED_TOOL_CALL` 或 `MALFORMED_RESPONSE` 结束且无函数调用时，Chat、Responses 与 Anthropic 请求以 502 `上游异常结束生成: <原因>` 结束（响应头已写出时为流内错误），Gemini 请求按官方形状以该 `finishReason` 结束；最后一次仍是无正文、媒体与函数调用的 `STOP` 时，Chat、Responses 与 Anthropic 请求以 502 `上游异常结束生成: STOP: 重新生成 3 次后仍没有内容` 结束，Gemini 请求按官方形状以 `STOP` 结束；已发出函数调用后流中断的尝试用尽次数时按 `STOP` 写出最后一次函数调用
 
 | 失败 | 判定 | 账户处理 | 换账户 |
 | --- | --- | --- | --- |
 | 认证失败 | token 端点以 4xx 拒绝刷新，或重发后仍为 401 | 移出调度 | 是 |
 | 需要验证 | 403，`VALIDATION_REQUIRED` 或消息含 `verify your account` | 移出调度，保持启用 | 是 |
-| 违反条款 | 403，`TOS_VIOLATION` 或消息含 `terms of service`（空白序列按一个空格比较） | 写为停用 | 否，同一请求不在其他账户上重发 |
+| 违反条款 | 403，`TOS_VIOLATION`、`TOS_VIOLATION_CONTACT_SUPPORT`、`WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT` 或消息含 `terms of service`（空白序列按一个空格比较） | 写为停用，原因写进账户记录 | 否，同一请求不在其他账户上重发 |
 | 账户受限 | 流中不带 `role` 的账户受限通知，见协议参考 | 写为停用 | 否，同一请求不在其他账户上重发 |
-| 没有许可 | 403，`SUBSCRIPTION_REQUIRED` 或消息含 `license`、`subscription` | 该模型冷却 1 小时 | 是 |
+| 没有许可 | 403，`SUBSCRIPTION_REQUIRED` 或消息含 `license`、`subscription` | 该模型冷却 1 小时，读到满额额度不解除 | 是 |
 | 不支持该思考档位 | 400，消息含 `Thinking level is unsupported` | 该模型冷却 1 小时 | 是 |
 | 账户所在地区不受支持 | 400，消息含 `User location is not supported` | 该模型冷却 1 小时 | 是 |
-| 额度耗尽 | `QUOTA_EXHAUSTED` | 该模型冷却到恢复时刻 | 是 |
-| AI 积分不足 | `INSUFFICIENT_G1_CREDITS_BALANCE` | 额度组冷却到恢复时刻 | 是 |
+| 额度耗尽 | `QUOTA_EXHAUSTED`、`OVERAGE_NOT_ENABLED`，ErrorInfo metadata 的 `quotaWindow` 为 `5h`（5 小时额度），或恢复时刻超过 240 秒的 `RATE_LIMIT_EXCEEDED` | 该模型冷却到恢复时刻 | 是 |
+| AI 积分或预付余额不足 | `INSUFFICIENT_G1_CREDITS_BALANCE`、`PREPAID_BALANCE_EXHAUSTED` | 额度组冷却到恢复时刻 | 是 |
 | 容量不足 | `MODEL_CAPACITY_EXHAUSTED` | 不冷却 | 是 |
+| 请求不完整 | 400，消息含 `incomplete envelope: unexpected EOF` | 不冷却 | 是 |
 | 请求内容 | 429，没有 ErrorInfo 与恢复时刻 | 不冷却 | 否，返回 400 并说明不是额度或限速 |
 | 限速 | 其他 429 | 该模型冷却到恢复时刻，没有时 1 分钟 | 是 |
 | 内部错误 | 500 `INTERNAL` | 该模型冷却 n 分钟，n 为连续次数；该模型已在冷却时不计次 | 是 |
@@ -757,14 +776,14 @@ HTTP 请求
 
 - 额度耗尽与 AI 积分不足：同一共享额度池的账户一起冷却，后台读取该账户额度；图像生成模型只冷却该账户的该模型；额度组的桶读到耗尽时，该组全部模型按额度摘要停用到桶重置
 - 连接错误：DNS、TCP、TLS 与代理失败，token 端点的 5xx 与 429，语音转写的 gRPC 错误；客户端未取消时才请求检测代理池。请求账本中这类尝试的状态码为 0，错误阶段为 `network`
-- 恢复时刻取 RetryInfo `retryDelay`、ErrorInfo `metadata.quotaResetDelay`、`quotaResetTimeStamp` 与响应头 `Retry-After`（秒数或 HTTP 日期）中最晚者；额度耗尽都没有时取目录 `quotaInfo.resetTime`，再没有时 1 分钟
+- 恢复时刻取 RetryInfo `retryDelay`、ErrorInfo `metadata.quotaResetDelay`、`quotaResetTimeStamp`、`quotaResetUTCTimestamp` 与响应头 `Retry-After`（秒数或 HTTP 日期）中最晚者；额度耗尽都没有时取目录 `quotaInfo.resetTime`，再没有时 1 分钟
 - 连续 INTERNAL 次数在该账户下一次成功生成后清零；同一账户上并发请求同时收到的 INTERNAL 只计一次
 - 冷却截止时刻按墙上时钟比较，系统睡眠期间冷却照常计时
-- 冷却解除：读到的额度摘要中一个额度组的桶全部满额（剩余比例为 1）时，解除该账户在该组与组内模型上的冷却；账户重新登录（refresh token 变化）后解除该账户的全部冷却
+- 冷却解除：读到的额度摘要中一个额度组的桶全部满额（剩余比例为 1）时，解除该账户在该组与组内模型上的冷却（没有许可的冷却除外）；账户重新登录（refresh token 变化）后解除该账户的全部冷却
 - 读额度：读取额度摘要遇到没有许可的 403 时，账户移出调度，原因为 `缺少产品许可：<上游消息>`；之后读额度成功时重新初始化
 - 限速的恢复时刻在 5 秒内时，请求等到恢复时刻后再次使用该账户，同一请求在每个账户上只等一次，不计入 12 个账户的上限
 - 初始化时 loadCodeAssist 给出 `ineligibleTiers` 且没有项目时，账户初始化失败，原因为各项 `reasonMessage` 与原文，`validationUrl` 作为验证链接
-- 移出调度的原因显示在管理端；需要验证时正文中的 `validation_url`、违反条款时的 `appeal_url` 作为链接
+- 移出调度与停用的原因显示在管理端，服务停用账户的原因写进账户记录，重启后仍显示，手动启用或停用时清空；需要验证时正文中的 `validation_url`、违反条款时的 `appeal_url` 作为链接
 - 图像、语音转写与 Tab 补全请求按同一张表处理失败；上游请求成功返回后流中出现的错误不换账户
 - Live 会话（`OpenLive`）在打开上游双向流期间按同一张表处理失败：401 丢弃 token 在同一账户重试一次，其余失败换号至换号上限，不做限速等待与连接错误单账户再试
 
@@ -837,6 +856,7 @@ HTTP 请求
 | `POST /api/pairing` | 生成远程配对令牌 |
 | `POST /api/pairing/accounts` | 凭配对令牌导入 token，不经管理会话 |
 | `GET /api/models` | 公开模型目录与各模型的就绪账户数 |
+| `GET /api/local-clients`、`POST /api/local-clients/{client}`、`DELETE /api/local-clients/{client}` | 本机 Claude Code、Codex 与 OpenCode 配置的检测、写入与还原，只接受回环地址的请求 |
 | `GET /api/quota/snapshots` | 范围内的额度快照 |
 | `GET /api/usage` | 用量报告 |
 | `GET /api/usage/records` | 一页请求记录 |
@@ -893,10 +913,13 @@ HTTP 请求
 | `GET /api/pairing` | — | `{"token","expires_at"}` 或 204 | — |
 | `POST /api/pairing` | — | 201 `{"token","expires_at"}` | — |
 | `POST /api/pairing/accounts` | `oauth2.Token` + `device` + 可选 `proxy`（Bearer 令牌） | 201 `{"account":"<邮箱>"}` | 400 `invalid_request`，401 `pairing_token_invalid`，502 `pairing_import_failed` |
-| `GET /api/models` | — | `{"models":[公开模型对象加 "accounts"]}` | 502 `models_failed` |
+| `GET /api/models` | — | `{"models":[公开模型对象加 "accounts" 与 "pricing"]}` | 502 `models_failed` |
+| `GET /api/local-clients?origin=<服务地址>` | — | `{"clients":[{"id","path","installed","state","backup"}]}`，`id` 为 `claude-code`、`codex`、`opencode`，`state` 为 `synced`（指向 `origin`：Claude Code 比较 `ANTHROPIC_BASE_URL`，Codex 与 OpenCode 另比较本服务 provider 的 `base_url`、`baseURL`）、`other`（指向别处）或 `none`，`backup` 表示可以还原；OpenCode 目录里有 `opencode.jsonc` 时检测、写入与还原都用这份文件 | 403 `local_only` |
+| `POST /api/local-clients/{client}` | Claude Code 与 OpenCode 为 `{"content":<合并进配置文件的对象>}`，Codex 为 `{"model","context_window","base_url","key"}` | `{"path":"<配置文件>"}`；配置文件为 `~/.claude/settings.json`、`~/.codex/config.toml`、`~/.config/opencode/opencode.json`，JSON 只替换 `content` 中出现的顶层键与其下一层成员，TOML 只替换顶层 `model`、`model_provider`、`model_context_window` 与 `[model_providers.antigravity2api]` 表；第一次写入前把原文件存为同目录的 `<文件名>.antigravity2api.bak`，写过的键与原先有没有配置文件记在 `<文件名>.antigravity2api.undo`；配置文件是符号链接时读写它指向的文件，备份与记录放在该文件旁 | 403 `local_only`，404 `unknown_client`，422 `config_unreadable`（原文件不是可合并的 JSON（含带注释的 `opencode.jsonc`），或 `config.toml` 把 `model_providers` 写成内联表或点分键，不改动） |
+| `DELETE /api/local-clients/{client}` | — | `{"path":"<配置文件>"}`；写过的键恢复为备份里的值，备份里没有的删除，文件的其余内容保持不变，随后删除备份与记录；原先没有配置文件且撤销后没有内容时删除配置文件 | 403 `local_only`，404 `no_backup`，422 `config_unreadable` |
 | `GET /api/requests` | — | `{"requests":[请求记录]}`，按开始时间升序 | — |
 | `POST /api/requests/{id}/cancel` | — | 204 | 404 `request_not_found` |
-| `DELETE /api/logs` | — | 204 | 500 `logs_clear_failed` |
+| `DELETE /api/logs?before=<RFC 3339 时刻>` | — | 204；删除内存与账本中该时刻及之前的日志，日志页传点击清空时最新一条日志的时间 | 400 `invalid_request`，500 `logs_clear_failed` |
 | `GET /api/prompt/rejected`、`POST /api/prompt/rejected/check` | — | `{"version","rules","custom","source","checked_at","updated_at","error","list"}` | — |
 | `GET /api/first-event-latency` | — | `{"latencies":[{"model","samples","p95_ms"}]}` | — |
 | `GET /api/settings`、`PATCH /api/settings` | 见“设置与系统提示预览” | 设置对象 | 400 `invalid_request`、`invalid_settings`，500 `settings_unreadable`、`settings_save_failed`、`settings_apply_failed` |
@@ -905,7 +928,7 @@ HTTP 请求
 
 - 通用：请求体不是合法 JSON 时返回 400 `invalid_request`
 - `/api/session` 与 `/api/status`：`local` 表示本机回环访问；`listen` 为实际监听地址，`reserved_listen` 未改用端口时为空串，`latest_version` 未读到时为空串
-- `/api/update`：空值字段省略；`updating` 为真时 `progress` 为 `{"stage","downloaded","total"}`，`stage` 依次为 `download`、`verify`、`install`、`restart`；详见[在线更新](#在线更新)
+- `/api/update`：空值字段省略；`updating` 为真时 `progress` 为 `{"stage","downloaded","total"}`，`stage` 依次为 `download`、`install`、`restart`；详见[在线更新](#在线更新)
 - `/api/paths`：`path` 按工作目录解析相对路径，不存在时取最近的已存在上级目录，`roots` 列出文件系统根；`files` 为逗号分隔扩展名（不区分大小写，省略时只列目录）。响应中子目录在前（以点开头者排在其余子目录之后），匹配扩展名且不以点开头的文件在后并带 `"file":true` 与字节数，各自按名称排序；根目录的 `parent` 为 `roots`
 - `/api/paths/places`：`name` 依次为 `downloads`、`desktop`、`documents`、`home`，只列存在的文件夹；Windows 取已知文件夹，Linux 读 `~/.config/user-dirs.dirs`，其余为主文件夹下的 `Downloads`、`Desktop`、`Documents`
 - `POST /api/paths/reveal`：仅本机回环访问可用（远程返回 403 `reveal_remote`）；Windows 调用 `explorer /select`，macOS 调用 `open -R`，其余以 `xdg-open` 打开所在文件夹
@@ -916,7 +939,7 @@ HTTP 请求
 - `GET /api/warmup` 与 `POST /api/warmup`：默认选中为各额度组中与周额度唤醒相同规则选出的模型；预热结果中 `ok` 为是否成功（失败带 `error`）、`request` 为请求记录 ID、`before` 与 `after` 为预热前后 `quota_group` 的额度桶（格式同账户 `quota`，模型未确定时省略 `quota_group`、两者为空数组）；管理端断开连接时预热照常完成
 - `POST /api/logins`：`mode` 为 `browser` 时等待回环回调，其余值按 `code` 模式运行，登录状态的 `mode` 保留提交原值；`proxy` 可选。登录状态对象为 `{"id","mode","url","state","account","error","expires_at"}`（`state` 为 `pending`、`completed`、`failed` 或 `canceled`；`account` 仅 `completed` 出现，`error` 仅 `failed` 与 `canceled` 出现；事件流 `login` 事件携带同一对象）
 - `GET /api/first-event-latency`：按目录模型 ID 排序，只列 24 小时内有原请求样本的模型
-- 公开模型对象为 `antigravity.Model` 的 JSON：`id`、`name`、`description`、`methods`、`input_token_limit`、`output_token_limit`、`capabilities`、`provider`、`quota_group`、`thinking_levels`、`default_thinking_level`，空值省略；`GET /api/models` 的 `accounts` 为就绪账户中目录含该模型的账户数（族条目按族内任一档位计，每个账户计一次；别名取目标模型的值）
+- 公开模型对象为 `antigravity.Model` 的 JSON：`id`、`name`、`description`、`methods`、`input_token_limit`、`output_token_limit`、`capabilities`、`provider`、`quota_group`、`thinking_levels`、`default_thinking_level`，空值省略；`GET /api/models` 的 `pricing` 为价目表中该模型当前每百万 token 的美元单价 `{"input","cached","output"}`（`cached` 为缓存命中输入单价），价目表中没有该模型时为 `null`，模型页据此显示价格列；`accounts` 为就绪账户中目录含该模型的账户数（族条目按族内任一档位计，每个账户计一次；别名取目标模型的值）
 - 请求记录、进行中记录与用量的字段见 [运行日志与请求账本](logging.md)；请求结果写作 `cancelled`，登录状态写作 `canceled`
 
 同一监听上的其他入口：`/v1/`、`/v1beta/`、`/ws/`、`/upload/` 为公开 API（未知路径见第 2 节“`api` 层的公开接口规则”），`/media/` 为生成媒体（不校验 API key），`POST /api/pairing/accounts` 为远程配对上传；其余路径由管理端静态资源处理：
@@ -1098,6 +1121,7 @@ HTTP 请求
 | 仪表盘 | 最近请求 | 近 24 小时最近 5 条请求 |
 | 账户 | 搜索与分页 | 匹配邮箱、备注名、项目与错误信息，每页 20 个 |
 | 模型 | 搜索 | 匹配模型 ID 与显示名 |
+| 模型 | 可用账户与 API 列 | 点可用账户数打开账户勾选对话框，保存时以 `PATCH /api/settings` 只提交 `MODEL_ACCOUNTS`，都不勾选时该模型可用全部账户；API 列的开关逐个切换模型是否在公开目录中显示，切换即以 `PATCH /api/settings` 只提交 `HIDE_MODELS` |
 | 请求 | 进行中 | 进行中请求与“停止” |
 | 请求 | 记录表 | 每条请求一行 |
 | 请求 | 记录详情 | 单条记录与各上游尝试 |
@@ -1146,10 +1170,10 @@ HTTP 请求
 
 | 分区 | 配置项 |
 | --- | --- |
-| 服务 `service` | `LISTEN`、`AUTH_DIR`（带文件夹选择器）、`RUNTIME_DIR`（带文件夹选择器）、API key（链接到接入页）、`MEDIA_OUTPUT`、`MEDIA_BASE_URL` |
+| 服务 `service` | `LISTEN`、`AUTH_DIR`（带文件夹选择器，桌面版为系统对话框）、`RUNTIME_DIR`（带文件夹选择器，桌面版为系统对话框）、`HIDE_DOCK_ICON`（只在 macOS 桌面版显示，保存后页面发 `desktop:dock:` 立即生效）、`CLIENT_VERSION`（下拉选择 `2.39.0` 或 `2.38.0`，默认 `2.39.0`）、API key（链接到接入页）、`MEDIA_OUTPUT`、`MEDIA_BASE_URL` |
 | 网络 `network` | `PROXY`（每行一个）与代理池状态 |
 | 系统提示 `prompt` | `SYSTEM_PROMPT`、原文预览、`SYSTEM_PROMPT_TEMPLATE`、`SYSTEM_PROMPT_USER_TEMPLATE`、上游拒绝句列表状态（立即更新、查看列表）、`REJECTED_RULES` |
-| 调度 `scheduling` | `ROUTING_STRATEGY`、`PREFER_LOWER_TIER_MODELS`、`ACCOUNT_CONCURRENCY`、`REQUEST_TIMEOUT`、`FIRST_EVENT_HEDGE`、`FIRST_EVENT_HEDGE_MODELS`、`NONSTREAM_KEEPALIVE`、`FAKE_STREAM`、`QUOTA_REFRESH_INTERVAL`、`QUOTA_RESERVE_PERCENT`、`WEEKLY_QUOTA_WARMUP`、模型映射（链接到 `/models/mapping`） |
+| 调度 `scheduling` | `ROUTING_STRATEGY`、`PREFER_LOWER_TIER_MODELS`、`ACCOUNT_CONCURRENCY`、`MAX_ACCOUNT_SWITCHES`、`MAX_QUOTA_SWITCHES`、`ACCOUNT_SWITCH_INTERVAL`、`REQUEST_TIMEOUT`、`FIRST_EVENT_HEDGE`、`FIRST_EVENT_HEDGE_MODELS`、`FIRST_EVENT_TIMEOUT`、`NONSTREAM_KEEPALIVE`、`FAKE_STREAM`、`QUOTA_REFRESH_INTERVAL`、`QUOTA_RESERVE_PERCENT`、`WEEKLY_QUOTA_WARMUP`、模型映射（链接到 `/models/mapping`） |
 | 日志 `logging` | `LOG_LEVEL`、`LOG_FORMAT`、`LOG_FILE`、`LOG_MAX_TOTAL_MB`、`REQUEST_LOG_BODIES` |
 | 远程访问 `remote` | `ADMIN_AUTH_ENABLED`、`ADMIN_USERNAME`、`ADMIN_PASSWORD`（已设置时输入框为空并显示占位） |
 | 关于 `about` | 版本与在线更新、宿主、监听地址、API 地址、启动时间、模拟的客户端版本与官方最新版本、许可证、主页、发行页 |
@@ -1157,6 +1181,9 @@ HTTP 请求
 | 数字项 | 加减按钮范围 | 可提交的值 |
 | --- | --- | --- |
 | `ACCOUNT_CONCURRENCY` | 1–64 | 正整数 |
+| `MAX_ACCOUNT_SWITCHES` | 0–12 | 0 或正整数 |
+| `MAX_QUOTA_SWITCHES`（选“自定义”时） | 0–12 | `off`、0 或正整数 |
+| `ACCOUNT_SWITCH_INTERVAL`、`FIRST_EVENT_TIMEOUT`（选“自定义”时，秒） | 1–3600 | `off` 或正整数 |
 | `QUOTA_RESERVE_PERCENT` | 0–99 | 0–99 的整数 |
 | `LOG_MAX_TOTAL_MB` | 20–100000 | 不小于 20 的整数 |
 
@@ -1546,7 +1573,7 @@ curl "<origin>/v1beta/models/<model>:streamGenerateContent?alt=sse" \
 | 宿主标识 | `/api/status` 的 `host` 为 `web` | `desktop` |
 
 - 桌面版的工作目录：Windows 为可执行文件所在目录（便携版），macOS 与 Linux 为用户配置目录下的 `Antigravity2API`；启动时创建并进入，`.env` 不存在时同时创建 `auth/` 目录与空 `.env` 文件
-- 桌面版执行子命令时不检查单实例；Windows 上附加启动它的控制台，没有控制台时新建一个
+- 桌面版执行子命令时不检查单实例；Windows 上附加启动它的控制台，没有控制台时新建一个；只带启动参数时运行桌面应用，不打开控制台
 
 命令行版不带任何参数启动时等同 `serve --open-ui`：服务开始监听后用系统浏览器打开 `http://<实际监听地址的回环形式>/`，Windows 经 `rundll32 url.dll,FileProtocolHandler`，macOS 经 `open`，其余经 `xdg-open`。
 
@@ -1575,10 +1602,10 @@ curl "<origin>/v1beta/models/<model>:streamGenerateContent?alt=sse" \
 
 - 额度组剩余没有数据时 `<x>%` 为 `—`；`Gemini Argon` 仅在存在带 `gemini-argon-wtu` 额度的已启用账户时显示
 - `各账户额度` 每行为 `<备注名或邮箱>  Gemini <x>% · Claude 与 GPT <y>%`（该账户带 `gemini-argon-wtu` 额度时在中间加入 `Gemini Argon <z>%`），停用账户为 `<名称>  已停用`；没有账户时省略该子菜单
-- 托盘额度经回环地址读取 `GET /api/accounts`，应用启动后每分钟、“刷新额度”完成后与界面语言变化时重建菜单（Windows 记下菜单项，下次弹出时使用）：账户在一个额度组的可用比例为该组各额度桶中最低的一项；额度组的剩余为已启用账户可用比例的平均，同一共享额度池的账户只计一次；百分比向下取整；“刷新额度”之后与“开机启动”前后各有一条分隔线
+- 托盘额度取自进程内的账户列表（服务每 2 秒投影一次，内容变化时经 `Deps.Accounts` 交给托盘，与 `GET /api/accounts` 中的账户同形），列表变化、点击菜单项后与界面语言变化时重建菜单（Windows 记下菜单项，下次弹出时使用）：账户在一个额度组的可用比例为该组各额度桶中最低的一项；额度组的剩余为已启用账户可用比例的平均，同一共享额度池的账户只计一次；百分比向下取整；“刷新额度”之后与“开机启动”前后各有一条分隔线
 - 带 `--hidden` 启动时只显示托盘，首次显示时创建窗口；开机启动项是否带它见下表
 - Linux 启动时查询会话总线上 `org.kde.StatusNotifierWatcher` 是否有所有者（`trayHosted`）；没有托盘宿主时服务就绪后写一条 Info 日志并打开窗口，`--hidden` 也打开；托盘项照常导出，托盘宿主出现后由 Wails 重新登记
-- 页面中的外部链接经系统浏览器打开；拖入窗口的文件与链接不被接受，窗口停留在管理端；Windows 上 WebView2 数据保存在 `%LocalAppData%\Antigravity2API\WebView2`
+- 页面中的外部链接经系统浏览器打开，接入页的一键导入链接拉起对应客户端；拖入窗口的文件与链接不被接受，窗口停留在管理端；Windows 上 WebView2 数据保存在 `%LocalAppData%\Antigravity2API\WebView2`
 - Windows 上 WebView2 以 `--disable-lcd-text` 启动，文字使用灰度抗锯齿
 - Windows 上经 Wails 查不到 WebView2 运行时版本时只创建托盘，菜单没有“显示窗口”：服务就绪后（`--hidden` 除外）在默认浏览器打开管理端，双击托盘图标（macOS 与 Linux 为单击）或再次运行可执行文件也打开管理端
 
@@ -1600,17 +1627,19 @@ curl "<origin>/v1beta/models/<model>:streamGenerateContent?alt=sse" \
 
 | 消息 | 作用 |
 | --- | --- |
-| `desktop:open:<绝对地址>` | 系统浏览器打开，只接受 http 与 https |
+| `desktop:open:<绝对地址>` | 交给系统默认程序打开，只接受 http、https 与接入页客户端的一键导入协议 `ccswitch`、`magpie`、`cherrystudio` |
 | `desktop:route:<路径与查询>` | 记录当前路由供重建窗口恢复，须以 `/` 开头 |
 | `desktop:window:minimise` | 最小化 |
 | `desktop:window:toggle-maximise` | 最大化或还原 |
 | `desktop:window:close` | 关闭窗口 |
 | `desktop:locale:<界面语言>` | 托盘菜单与对话框改用该语言 |
 | `desktop:theme:<dark 或 light>` | 之后弹出的 Windows 托盘菜单用该配色 |
+| `desktop:dock:<show 或 hide>` | macOS 在主线程把激活策略切换为 Regular 或 Accessory，显示或隐藏 Dock 图标；其他系统忽略 |
+| `desktop:pick:<JSON {"title","start"}>` | 打开附着在窗口上的系统选择文件夹对话框，从 `start` 或其最近的已存在上级目录开始（相对路径按数据目录解析），以 `desktop:picked` 页面事件交回所选路径（取消时为空串） |
 | `wails:drag` | 开始拖动窗口 |
 | `wails:resize:<方向>-resize` | 从边缘缩放，方向为 `n`、`s`、`e`、`w` 与组合 |
 
-- 消息分发：`desktop:locale:` 与 `desktop:theme:` 由托盘按 `localePrefix`、`themePrefix` 处理（不支持的语言忽略）；`desktop:open:`、`desktop:route:` 与 `desktop:window:` 由 `RawMessageHandler` 按 `openPrefix`、`routePrefix`、`windowPrefix` 处理（窗口动作取自 `windowActions`，未知动作忽略）；关闭窗口在 Windows 与 macOS 上结束窗口、应用留在托盘
+- 消息分发：`desktop:locale:` 与 `desktop:theme:` 由托盘按 `localePrefix`、`themePrefix` 处理（不支持的语言忽略）；`desktop:pick:`、`desktop:dock:`、`desktop:open:`、`desktop:route:` 与 `desktop:window:` 由 `RawMessageHandler` 按 `pickPrefix`、`dockPrefix`、`openPrefix`、`routePrefix`、`windowPrefix` 处理（窗口动作取自 `windowActions`，未知动作忽略）；关闭窗口在 Windows 与 macOS 上结束窗口、应用留在托盘
 - 注入脚本（`page.js`）：`target="_blank"` 或跨源链接的点击与 `window.open` 转为 `desktop:open:`（相对地址按页面地址补全）；包装 `history.pushState`/`replaceState` 并监听 `popstate`，在初始化与每次路由变化时发送 `desktop:route:`；在计算样式 `--wails-draggable` 为 `drag` 的元素上按左键移动发 `wails:drag`、双击发 `desktop:window:toggle-maximise`；注入时与 `html` 的 `lang`、`data-theme` 变化时发 `desktop:locale:` 与 `desktop:theme:`；距窗口边缘 5px、角落 15px 内按左键移动发缩放消息并切换光标（macOS 与窗口最大化时停用边缘缩放）
 - 最大化同步：每次窗口尺寸变化与页面加载后，桌面壳执行 `window.dispatchEvent(new CustomEvent("desktop:maximised", {detail: <是否最大化>}))`（`maximisedEvent`）；注入脚本据此停用边缘缩放，顶栏按钮在“最大化 / 还原”之间切换
 
@@ -1639,7 +1668,7 @@ NoDisplay=false
 Terminal=false
 ```
 
-- 托盘“开机启动”的勾选状态在每次重建菜单（每分钟与“刷新额度”之后）时读取：Windows 为 Run 值的第一个参数与可执行文件相同（不区分大小写），macOS 为 SMAppService 状态为已启用或 plist 的第一个程序参数与可执行文件相同，Linux 为 `.desktop` 的 `Exec` 第一个参数与可执行文件相同
+- 托盘“开机启动”的勾选状态在每次重建菜单时读取：Windows 为 Run 值的第一个参数与可执行文件相同（不区分大小写），macOS 为 SMAppService 状态为已启用或 plist 的第一个程序参数与可执行文件相同，Linux 为 `.desktop` 的 `Exec` 第一个参数与可执行文件相同
 - 切换失败时勾选状态恢复原值，并以对话框显示错误
 
 ### 子命令输出
@@ -1725,13 +1754,13 @@ bob@example.com    error  free-tier           需要验证：...
 
 ### 在线更新
 
-在线更新在 `internal/app/update.go`（版本查询、下载与校验）、`update_headless.go` 与 `update_desktop.go`（按构建选择发行包与安装方式）和 `internal/desktop/update.go`（Wails 更新器）：
+在线更新在 `internal/app/update.go`（版本查询与下载）、`update_headless.go` 与 `update_desktop.go`（按构建选择发行包与安装方式）和 `internal/desktop/update.go`（Wails 更新器）：
 
-- `GET /api/update` 读取 GitHub 最新发行版本（缓存一小时，`?refresh=1` 重新读取，单次检查超时 10 秒），返回 `current`、`latest`、`available`、`mode`、发布说明、时间与日志目录 `log_dir`；`POST /api/update` 重新读取后安装，成功返回 202，已是最新、源码构建、容器部署或更新进行中返回 409 `update_conflict`，下载或校验失败返回 502 `update_failed`；请求与下载都经 `PROXY`，未设置时用系统代理
+- `GET /api/update` 读取 GitHub 最新发行版本（缓存一小时，`?refresh=1` 重新读取，单次检查超时 10 秒），返回 `current`、`latest`、`available`、`mode`、发布说明、时间与日志目录 `log_dir`；`POST /api/update` 重新读取后安装，成功时先写出 202 再重启，已是最新、源码构建、容器部署或更新进行中返回 409 `update_conflict`，下载失败返回 502 `update_failed`；请求与下载都经 `PROXY`，未设置时用系统代理
 - `GET /api/update` 读取 GitHub 失败时返回 200，`error` 为失败原因，`latest`、`notes`、`url` 与 `published_at` 保留上一次成功读取的值；失败的读取同样更新 `checked_at` 并缓存一小时。读取过程中客户端断开时返回 502 `update_check_failed`。`mode` 不为 `binary` 时不读取 GitHub
 - 版本取构建信息的模块版本，没有时为 `(devel)`：不带预发布与构建后缀的语义化版本为 `binary`，伪版本、预发布标签、`+dirty` 与 `(devel)` 为 `development`；`binary` 版本在存在 `/.dockerenv` 或 `/run/.containerenv` 时为 `container`
 - 镜像构建版本：CI 标签发布使用 `Dockerfile` 的 `target: release` 阶段直接打包 `headless` 作业产物，版本为该标签、`mode` 为 `container`；本地 `docker build` 使用 `build` 阶段（上下文含 `.git` 与受版本管理的文件，`.dockerignore` 排除 Git 忽略产物与本地数据），标签提交构建为 `container`，含未提交改动的工作区构建为 `+dirty`、`mode` 为 `development`
-- 下载与校验：从 GitHub 最新发行版本接口（`https://api.github.com/repos/Mag1cFall/Antigravity2API/releases/latest`）中找到同名资产，按其 `browser_download_url` 下载，以资产的 `digest` 字段（`sha256:<十六进制>`）校验整个发行包；没有该字段或摘要不一致时失败
+- 版本查询与下载：对 `https://github.com/Mag1cFall/Antigravity2API/releases/latest` 发 HEAD，从跳转目标 `/releases/tag/<版本号>` 取版本号与发布页地址，从 `releases.atom` 中链接指向该版本的条目取 GitHub 渲染的 HTML 发行说明与发布时间；发行包从 `releases/download/<版本号>/<发行包>` 下载，Windows 与 Linux 从发行包中边解压边写出可执行文件
 
 | 运行方式 | 发行包 | 安装 |
 | --- | --- | --- |
@@ -1741,7 +1770,7 @@ bob@example.com    error  free-tier           需要验证：...
 
 - 替换后重启：停止服务后以 `serve`、原参数与 `--open-ui=false` 启动新版本；Windows 上新进程沿用当前控制台，其他系统原地替换进程；HTTP 服务关闭超时也照常重启
 - Wails 更新器重启：更新器的辅助进程等当前进程结束后替换文件并启动新版本；Linux 与 macOS 的暂存目录与替换目标位于同一目录
-- 旧版本清理：各平台在下次服务启动时都会尝试删除可执行文件旁残留的 `.<文件名>.old`（selfupdate 生成，Windows 命令行版为隐藏文件）与 `<文件名>.old.<时间戳>`（Wails 更新器生成）
+- 旧版本清理：各平台在下次服务启动时逐项读取可执行文件所在目录，删除残留的 `.<文件名>.old`（selfupdate 生成，Windows 命令行版为隐藏文件）与 `<文件名>.old.<时间戳>`（Wails 更新器生成）
 - 管理端事件流断开重连后读取 `/api/status`，版本与上次不同时刷新页面，在线更新重启后任何页面都切换到新版本
 
 设置页“关于”分区的“版本与在线更新”一项读取 `GET /api/update`，按第一条符合的行显示：
@@ -1758,9 +1787,9 @@ bob@example.com    error  free-tier           需要验证：...
 | `available` | `新版本 <latest> · <published_at>发布` 与“更新到 <latest>” |
 | 其他 | `已是最新版本 · <checked_at>检查` |
 
-- 更新中每 250 ms 轮询一次，按阶段显示 `正在下载 <latest>`、`正在校验 <latest> 的发行包` 或 `正在替换程序`；进入 `restart` 阶段超过 60 秒仍未切到新版本时切换为错误提示并显示 `log_dir`
+- 更新中每 250 ms 轮询一次，离开设置页后回来照常继续，按阶段显示 `正在下载 <latest>` 或 `正在替换程序`；进入 `restart` 阶段超过 60 秒仍未切到新版本时切换为错误提示并显示 `log_dir`
 - 后三行都带“检查更新”按钮，请求 `GET /api/update?refresh=1` 并以结果替换显示，失败时弹出错误提示；带 `error` 且 `available` 时同样显示“更新到 <latest>”
-- “更新到 <latest>”打开确认对话框：标题 `更新到 <latest>`，说明 `下载 <latest> 的发行包并校验 SHA-256，替换程序后重启，页面在新版本就绪后自动刷新。`，正文以 Markdown 渲染 `notes` 并附指向 `url` 的发布页链接，按钮“取消”与“确认更新”；“确认更新”发 `POST /api/update`，成功关闭对话框，失败弹出错误提示
+- “更新到 <latest>”打开确认对话框：标题 `更新到 <latest>`，说明 `下载 <latest> 的发行包，替换程序后重启，页面在新版本就绪后自动刷新。`，正文为 `notes` 的 HTML（链接在新标签页打开）并附指向 `url` 的发布页链接，按钮“取消”与“确认更新”；“确认更新”发 `POST /api/update`，成功关闭对话框，失败弹出错误提示
 - 时间按界面语言的完整日期时间显示
 
 ## 7. 测试

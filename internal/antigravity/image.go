@@ -101,7 +101,7 @@ func (c *Client) GenerateContent(ctx context.Context, envelope any) (<-chan Even
 	if err != nil {
 		return nil, nil, err
 	}
-	exchange := &Exchange{URL: c.base + "/v1internal:generateContent", Request: payload}
+	exchange := &Exchange{URL: c.base + "/v1internal:generateContent", Request: payload, RequestSize: int64(len(payload))}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, exchange.URL, bytes.NewReader(payload))
 	if err != nil {
 		return nil, exchange, err
@@ -118,6 +118,7 @@ func (c *Client) GenerateContent(ctx context.Context, envelope any) (<-chan Even
 	if err != nil {
 		return nil, exchange, err
 	}
+	exchange.ResponseSize = int64(len(exchange.Response))
 	if response.StatusCode/100 != 2 {
 		return nil, exchange, &UpstreamError{Status: response.StatusCode, Body: exchange.Response, RetryAfter: response.Header.Get("Retry-After")}
 	}

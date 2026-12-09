@@ -67,11 +67,13 @@ func dispatch(ctx context.Context, args []string) (bool, error) {
 		return true, accountsCommand(args[1:])
 	case "status":
 		return true, statusCommand(ctx, args[1:])
+	case "health":
+		return true, healthCommand(ctx, args[1:])
 	case "version":
 		fmt.Println(app.Version())
 		return true, nil
 	}
-	return true, fmt.Errorf("未知子命令 %q，可用：serve、login、import、switch、accounts、status、version", args[0])
+	return true, fmt.Errorf("未知子命令 %q，可用：serve、login、import、switch、accounts、status、health、version", args[0])
 }
 
 // load 读取当前目录的 .env 并应用启动参数
@@ -84,6 +86,7 @@ func load(overrides config.Overrides) (config.Config, error) {
 		return config.Config{}, err
 	}
 	overrides.Apply(&cfg)
+	antigravity.SetClientVersion(cfg.ClientVersion)
 	return cfg, nil
 }
 
@@ -117,16 +120,35 @@ func proxyOf(live *atomic.Pointer[config.Config]) antigravity.Proxy {
 	}
 }
 
-// serveCommand 解析 serve 的参数并运行服务，openDefault 为 --open-ui 的默认值；在线更新完成后以原参数启动新版本
-func serveCommand(ctx context.Context, args []string, openDefault bool) error {
+// parseServeOptions 解析 serve 的启动参数与配置，返回配置、命令行覆盖与是否打开管理端（显式 --open-ui 优先于 OPEN_UI，未设置时取 openDefault）
+func parseServeOptions(args []string, openDefault bool) (config.Config, config.Overrides, bool, error) {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	var overrides config.Overrides
 	overrides.BindFlags(flags)
 	openUI := flags.Bool("open-ui", openDefault, "启动后用系统浏览器打开管理端，不带任何参数启动时默认打开")
 	if err := flags.Parse(args); err != nil {
-		return err
+		return config.Config{}, config.Overrides{}, false, err
 	}
 	cfg, err := load(overrides)
+	if err != nil {
+		return config.Config{}, config.Overrides{}, false, err
+	}
+	openFlagSet := false
+	flags.Visit(func(item *flag.Flag) {
+		if item.Name == "open-ui" {
+			openFlagSet = true
+		}
+	})
+	shouldOpen := *openUI
+	if !openFlagSet && cfg.OpenUI != nil {
+		shouldOpen = *cfg.OpenUI
+	}
+	return cfg, overrides, shouldOpen, nil
+}
+
+// serveCommand 解析 serve 的参数并运行服务，openDefault 为 --open-ui 的默认值；在线更新完成后以原参数启动新版本
+func serveCommand(ctx context.Context, args []string, openDefault bool) error {
+	cfg, overrides, openUI, err := parseServeOptions(args, openDefault)
 	if err != nil {
 		return err
 	}
@@ -134,10 +156,10 @@ func serveCommand(ctx context.Context, args []string, openDefault bool) error {
 	defer cancel()
 	var updated atomic.Bool
 	ready := func(string) {}
-	if *openUI {
+	if openUI {
 		ready = func(address string) { go openAdmin("http://" + loopback(address) + "/") }
 	}
-	err = serve(ctx, "web", cfg, overrides, ready, func() { updated.Store(true); cancel() })
+	err = serve(ctx, "web", cfg, overrides, ready, func() { updated.Store(true); cancel() }, nil)
 	if !updated.Load() {
 		return err
 	}
@@ -159,8 +181,8 @@ func relaunch(args []string) error {
 	return syscall.Exec(executable, append([]string{executable}, args...), os.Environ())
 }
 
-// serve 装配日志、账本、账户库与服务，在 cfg.Listen 上运行到 ctx 结束，ready 在开始监听后以实际监听地址调用，restart 在在线更新安装完成后调用
-func serve(ctx context.Context, host string, cfg config.Config, overrides config.Overrides, ready func(address string), restart func()) error {
+// serve 装配日志、账本、账户库与服务，在 cfg.Listen 上运行到 ctx 结束，ready 在开始监听后以实际监听地址调用，restart 在在线更新安装完成后调用，accounts 见 app.Deps.Accounts
+func serve(ctx context.Context, host string, cfg config.Config, overrides config.Overrides, ready func(address string), restart func(), accounts func(list []byte)) error {
 	live := liveOf(cfg)
 	logger, err := logging.New(filepath.Join(cfg.RuntimeDir, "logs"), cfg.LogLevel, cfg.LogFormat, cfg.LogFile, cfg.LogMaxTotalMB)
 	if err != nil {
@@ -183,7 +205,7 @@ func serve(ctx context.Context, host string, cfg config.Config, overrides config
 	if err != nil {
 		return err
 	}
-	return app.Serve(ctx, live, app.Deps{Service: svc, Store: store, Ledger: ledger, Logger: logger, Overrides: overrides, Host: host, UI: webui.Handler(), Restart: restart, Ready: ready})
+	return app.Serve(ctx, live, app.Deps{Service: svc, Store: store, Ledger: ledger, Logger: logger, Overrides: overrides, Host: host, UI: webui.Handler(), Restart: restart, Ready: ready, Accounts: accounts})
 }
 
 // openAdmin 用系统浏览器打开管理端
@@ -253,11 +275,17 @@ func loginCommand(ctx context.Context, args []string) error {
 	if *code {
 		authorized, err = antigravity.LoginTerminal(ctx, proxy, func(link string) (string, error) { return promptCode(ctx, link) })
 	} else {
-		authorized, err = antigravity.LoginBrowser(ctx, proxy, func(link string) error {
+		pasted := make(chan string, 1)
+		authorized, err = antigravity.LoginBrowserOrPaste(ctx, proxy, func(link string) error {
 			fmt.Println("在浏览器中完成 Google 登录：")
 			fmt.Println(link)
-			return openBrowser(link)
-		})
+			fmt.Println("浏览器不在本机时，登录后把地址栏中以 http://localhost 开头的地址粘贴到这里并回车：")
+			go antigravity.ReadPasted(os.Stdin, pasted)
+			if err := openBrowser(link); err != nil {
+				fmt.Println("没能自动打开浏览器，请手动打开上面的链接")
+			}
+			return nil
+		}, pasted)
 	}
 	stop()
 	if err != nil {
@@ -383,6 +411,25 @@ func accountsCommand(args []string) error {
 		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n", account.Email, account.Tier, state, account.AddedAt.Local().Format(time.DateTime))
 	}
 	return writer.Flush()
+}
+
+// healthCommand 请求运行中服务的 /health，服务没有应答时返回错误，供 Docker HEALTHCHECK 使用
+func healthCommand(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("health", flag.ContinueOnError)
+	var overrides config.Overrides
+	overrides.BindFlags(flags)
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := load(overrides)
+	if err != nil {
+		return err
+	}
+	var health struct{}
+	if err := getJSON(ctx, "http://"+loopback(cfg.Listen)+"/health", &health); err != nil {
+		return fmt.Errorf("服务未在 %s 运行: %w", cfg.Listen, err)
+	}
+	return nil
 }
 
 // statusCommand 读取运行中服务的状态与账户额度

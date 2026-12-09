@@ -27,11 +27,28 @@ const (
 	bidiMethod = "/google.gca.aicode.v1alpha.PredictionService/BidiGenerateContent"
 	// transcriptionMIME 为音频块的 MIME，16 kHz 单声道 16 位小端 PCM
 	transcriptionMIME = "audio/pcm;rate=16000"
-	// transcriptionInterval 为相邻音频块的发送间隔
-	transcriptionInterval = 40 * time.Millisecond
 	// grpcUserAgent 为 grpc-go 写出的 User-Agent，也是经 HTTP 代理时 CONNECT 的 User-Agent
 	grpcUserAgent = "grpc-go/" + grpc.Version
 )
+
+var (
+	// transcriptionInterval 为相邻音频块的发送间隔
+	transcriptionInterval = 40 * time.Millisecond
+	// transcriptionMaxDuration 为官方听写会话的单条流最长持续时间
+	transcriptionMaxDuration = 4 * time.Minute
+	// transcriptionSegmentDuration 为单段音频的最大时长，留出建连与收尾余量以确保不触达 transcriptionMaxDuration
+	transcriptionSegmentDuration = 3*time.Minute + 45*time.Second
+	// openTranscribe 为打开转写双向流的入口，供单测替换为本地替身流
+	openTranscribe = func(c *Client, ctx context.Context) (transcribeStream, error) { return c.OpenLive(ctx) }
+)
+
+// transcribeStream 为转写所需的双向流接口，由 LiveStream 实现
+type transcribeStream interface {
+	Send([]byte) error
+	Recv() ([]byte, error)
+	CloseSend() error
+	Close()
+}
 
 // rawCodec 原样收发已编码的 protobuf 字节，名称为空使请求的 content-type 为 application/grpc
 type rawCodec struct{}
@@ -50,18 +67,23 @@ func (rawCodec) Unmarshal(data mem.BufferSlice, v any) error {
 // Name 返回空的 content-subtype
 func (rawCodec) Name() string { return "" }
 
-// bearer 以账户 token 为每次 gRPC 调用写入 authorization 元数据
+// bearer 以账户 token 为每次 gRPC 调用写入 authorization 与可选的 x-aicode-account-track 元数据
 type bearer struct {
-	source oauth2.TokenSource
+	source       oauth2.TokenSource
+	accountTrack string
 }
 
-// GetRequestMetadata 返回 Bearer 授权头
-func (b bearer) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
-	token, err := b.source.Token()
+// GetRequestMetadata 以调用方的 ctx 取得 access token，返回 Bearer 授权头与账户轨道元数据
+func (b bearer) GetRequestMetadata(ctx context.Context, _ ...string) (map[string]string, error) {
+	token, err := tokenContext(ctx, b.source)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{"authorization": token.Type() + " " + token.AccessToken}, nil
+	md := map[string]string{"authorization": token.Type() + " " + token.AccessToken}
+	if b.accountTrack != "" {
+		md["x-aicode-account-track"] = b.accountTrack
+	}
+	return md, nil
 }
 
 // RequireTransportSecurity 要求 TLS
@@ -73,11 +95,49 @@ type Transcription struct {
 	Messages []string
 }
 
-// Transcribe 经 BidiGenerateContent 双向流按实时节奏转写 16 kHz 单声道 PCM
+// transcriptionSegmentBytes 返回单段转写会话的最大 PCM 字节数，按 VoiceMicFrame 对齐
+func transcriptionSegmentBytes() int {
+	frames := max(int(transcriptionSegmentDuration/transcriptionInterval), 1)
+	return frames * VoiceMicFrame
+}
+
+// Transcribe 经 BidiGenerateContent 双向流按实时节奏转写 16 kHz 单声道 PCM；超过单段上限的音频分段发送并按顺序合并，每段独立受 transcriptionMaxDuration 限制；收到上游消息与每段完成时调用 progress
 // 帧格式与发送节奏见 docs/protocol.md“语音转写双向流”
-func (c *Client) Transcribe(ctx context.Context, model string, pcm []byte) (Transcription, error) {
+func (c *Client) Transcribe(ctx context.Context, model string, pcm []byte, progress func()) (Transcription, error) {
+	limit := transcriptionSegmentBytes()
+	if len(pcm) <= limit {
+		seg, err := c.transcribeSegment(ctx, model, pcm, progress)
+		if err == nil && progress != nil {
+			progress()
+		}
+		return seg, err
+	}
+	var merged Transcription
+	var texts []string
+	for offset := 0; offset < len(pcm); offset += limit {
+		chunk := pcm[offset:min(offset+limit, len(pcm))]
+		seg, err := c.transcribeSegment(ctx, model, chunk, progress)
+		merged.Messages = append(merged.Messages, seg.Messages...)
+		if err != nil {
+			return merged, err
+		}
+		if progress != nil {
+			progress()
+		}
+		if seg.Text != "" {
+			texts = append(texts, seg.Text)
+		}
+	}
+	merged.Text = strings.Join(texts, " ")
+	return merged, nil
+}
+
+// transcribeSegment 在单条 BidiGenerateContent 双向流内按实时节奏转写一段不超过上限的 PCM，单流最长不超过 transcriptionMaxDuration
+func (c *Client) transcribeSegment(ctx context.Context, model string, pcm []byte, progress func()) (Transcription, error) {
+	ctx, cancel := context.WithTimeout(ctx, transcriptionMaxDuration)
+	defer cancel()
 	started := time.Now()
-	stream, err := c.OpenLive(ctx)
+	stream, err := openTranscribe(c, ctx)
 	if err != nil {
 		return Transcription{}, transcriptionError(ctx, err)
 	}
@@ -91,6 +151,9 @@ func (c *Client) Transcribe(ctx context.Context, model string, pcm []byte) (Tran
 		raw, err := stream.Recv()
 		if err != nil {
 			return serverMessage{}, err
+		}
+		if progress != nil {
+			progress()
 		}
 		result.Messages = append(result.Messages, base64.StdEncoding.EncodeToString(raw))
 		return parseServerMessage(raw)
@@ -114,6 +177,19 @@ func (c *Client) Transcribe(ctx context.Context, model string, pcm []byte) (Tran
 				texts = append(texts, message.inputTranscription)
 			}
 		}
+	}()
+	recvJoined := false
+	var recvErr error
+	waitRecv := func() error {
+		if !recvJoined {
+			recvJoined = true
+			recvErr = <-received
+		}
+		return recvErr
+	}
+	defer func() {
+		stream.Close()
+		waitRecv()
 	}()
 	if err := stream.Send(realtimeInput(5, nil)); err != nil {
 		return Transcription{}, transcriptionError(ctx, err)
@@ -141,7 +217,7 @@ func (c *Client) Transcribe(ctx context.Context, model string, pcm []byte) (Tran
 	if err := stream.CloseSend(); err != nil {
 		return Transcription{}, transcriptionError(ctx, err)
 	}
-	if err := <-received; !errors.Is(err, io.EOF) {
+	if err := waitRecv(); !errors.Is(err, io.EOF) {
 		return Transcription{}, transcriptionError(ctx, err)
 	}
 	result.Text = strings.Join(texts, " ")

@@ -321,8 +321,8 @@ func (total *aggregate) stats() UsageStats {
 
 // latency 由总和、数量与分布计算平均值与分位数
 func latency(sum int64, count int64, distribution *dense) UsageLatency {
-	values := distribution.quantiles(0.5, 0.95, 0.99)
-	return UsageLatency{AvgMS: float64(sum) / float64(count), P50MS: values[0], P95MS: values[1], P99MS: values[2]}
+	p50, p95, p99 := distribution.quantiles3()
+	return UsageLatency{AvgMS: float64(sum) / float64(count), P50MS: p50, P95MS: p95, P99MS: p99}
 }
 
 // source 是统计段的读取来源
@@ -472,10 +472,10 @@ func (store *Store) scan(ctx context.Context, part segment, filters map[string][
 				&firstEvents, &value.lastTime); err != nil {
 				return errors.Join(err, rows.Close())
 			}
-			if value.duration, err = decodeCounts(durations); err != nil {
+			if value.duration, err = decodeCountsInto(value.duration, durations); err != nil {
 				return errors.Join(err, rows.Close())
 			}
-			if value.firstEvent, err = decodeCounts(firstEvents); err != nil {
+			if value.firstEvent, err = decodeCountsInto(value.firstEvent, firstEvents); err != nil {
 				return errors.Join(err, rows.Close())
 			}
 			visit(value)
@@ -516,43 +516,66 @@ func (store *Store) scan(ctx context.Context, part segment, filters map[string][
 // Usage 返回时间范围内的汇总、上一周期、当前吞吐、逐桶趋势、堆叠序列、分项与筛选候选
 func (store *Store) Usage(ctx context.Context, query UsageQuery) (UsageReport, error) {
 	now := time.Now()
+	if query.Location == nil {
+		query.Location = time.Local
+	}
+	if query.Bucket <= 0 {
+		query.Bucket = time.Hour
+	}
 	from, to := query.From.UnixMilli(), query.To.UnixMilli()
 	starts := bucketStarts(query.From, query.To, query.Bucket, query.Location)
 	totals := &aggregate{}
-	buckets := make([]*aggregate, len(starts))
-	for index := range buckets {
-		buckets[index] = &aggregate{}
-	}
-	groups := map[string]map[string]*aggregate{}
-	for _, dimension := range usageDimensions {
-		groups[dimension] = map[string]*aggregate{}
-	}
+	buckets := make([]aggregate, len(starts))
+	byModel := map[string]*aggregate{}
+	byAccount := map[string]*aggregate{}
+	byAPIKey := map[string]*aggregate{}
+	byProtocol := map[string]*aggregate{}
+	byState := map[string]*aggregate{}
+	byQuotaGroup := map[string]*aggregate{}
+	byStatus := map[int]*aggregate{}
 	pairs := map[[2]string]*aggregate{}
 	stack := map[string][][2]int64{}
 	add := func(target map[string]*aggregate, key string, value *entry) {
-		if target[key] == nil {
-			target[key] = &aggregate{}
+		slot := target[key]
+		if slot == nil {
+			slot = &aggregate{}
+			target[key] = slot
 		}
-		target[key].add(value)
+		slot.add(value)
 	}
 	visit := func(value *entry) {
 		index := bucketIndex(starts, value.time)
 		totals.add(value)
 		buckets[index].add(value)
-		for _, dimension := range usageDimensions {
-			add(groups[dimension], value.dimension(dimension), value)
+		add(byModel, value.model, value)
+		add(byAccount, value.account, value)
+		add(byAPIKey, value.apiKey, value)
+		add(byProtocol, value.protocol, value)
+		add(byState, value.state, value)
+		add(byQuotaGroup, value.quotaGroup, value)
+		statusSlot := byStatus[value.status]
+		if statusSlot == nil {
+			statusSlot = &aggregate{}
+			byStatus[value.status] = statusSlot
 		}
+		statusSlot.add(value)
 		pair := [2]string{value.account, value.model}
-		if pairs[pair] == nil {
-			pairs[pair] = &aggregate{}
+		pairSlot := pairs[pair]
+		if pairSlot == nil {
+			pairSlot = &aggregate{}
+			pairs[pair] = pairSlot
 		}
-		pairs[pair].add(value)
-		key := value.dimension(query.Stack)
-		if stack[key] == nil {
-			stack[key] = make([][2]int64, len(starts))
+		pairSlot.add(value)
+		if query.Stack != "" {
+			key := value.dimension(query.Stack)
+			series := stack[key]
+			if series == nil {
+				series = make([][2]int64, len(starts))
+				stack[key] = series
+			}
+			series[index][0] += value.requests
+			series[index][1] += value.inputTokens + value.reasoningTokens + value.replyTokens
 		}
-		stack[key][index][0] += value.requests
-		stack[key][index][1] += value.inputTokens + value.reasoningTokens + value.replyTokens
 	}
 	segments := plan(from, to, starts)
 	for _, part := range segments {
@@ -570,11 +593,24 @@ func (store *Store) Usage(ctx context.Context, query UsageQuery) (UsageReport, e
 	if err := store.scan(ctx, segment{from: now.Add(-recentWindow).UnixMilli(), to: now.UnixMilli() + 1}, query.Filters, recent.add); err != nil {
 		return UsageReport{}, err
 	}
+	statusGroups := make(map[string]*aggregate, len(byStatus))
+	for code, total := range byStatus {
+		statusGroups[strconv.Itoa(code)] = total
+	}
+	groups := map[string]map[string]*aggregate{
+		"model":       byModel,
+		"account":     byAccount,
+		"api_key":     byAPIKey,
+		"protocol":    byProtocol,
+		"state":       byState,
+		"quota_group": byQuotaGroup,
+		"status":      statusGroups,
+	}
 	report := UsageReport{
 		From: query.From.UTC(), To: query.To.UTC(), BucketSeconds: int64(query.Bucket / time.Second), GeneratedAt: now.UTC(),
 		Totals: totals.stats(), Previous: previous.stats(), StackBy: query.Stack,
 		Recent:  UsageRecent{Minutes: int(recentWindow / time.Minute), Requests: recent.requests, Tokens: recent.stats().TotalTokens},
-		Buckets: make([]UsageBucket, len(starts)), Groups: map[string][]UsageGroup{}, Pairs: []UsagePair{},
+		Buckets: make([]UsageBucket, len(starts)), Groups: map[string][]UsageGroup{}, Pairs: make([]UsagePair, 0, len(pairs)),
 	}
 	for index, start := range starts {
 		report.Buckets[index] = UsageBucket{At: time.UnixMilli(start).UTC(), UsageStats: buckets[index].stats()}

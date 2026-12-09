@@ -50,7 +50,7 @@ func (s *server) checkVersions() {
 			slog.Warn("读取官方客户端最新版本失败 | 错误="+err.Error(), "source", "service")
 		} else {
 			s.latest.Store(&version)
-			slog.Info("官方客户端最新版本 | 版本="+version+" 当前="+antigravity.ClientVersion, "source", "service")
+			slog.Info("官方客户端最新版本 | 版本="+version+" 当前="+antigravity.ClientVersion(), "source", "service")
 		}
 		select {
 		case <-ticker.C:
@@ -74,7 +74,7 @@ func (s *server) latestVersion(client *updater, language string) (string, error)
 	ctx, cancel := context.WithTimeout(s.ctx, versionTimeout)
 	defer cancel()
 	status, body, err := client.get(ctx, target, [][2]string{
-		{"x-user-staging-id", staging}, {"x-app-version", antigravity.ClientVersion}, {"user-agent", "electron-builder"},
+		{"x-user-staging-id", staging}, {"x-app-version", antigravity.ClientVersion()}, {"user-agent", "electron-builder"},
 		{"cache-control", "no-cache"}, {"sec-fetch-site", "none"}, {"sec-fetch-mode", "no-cors"}, {"sec-fetch-dest", "empty"},
 		{"accept-encoding", "gzip, deflate, br, zstd"}, {"accept-language", language}, {"priority", "u=4, i"},
 	}, proxy)

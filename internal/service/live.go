@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -25,10 +26,15 @@ var liveURLs = map[bool]string{
 // 401 时丢弃 token 在同一账户重试一次，其余失败按 fail 换号最多 accountLimit 个，不做限速等待与连接错误再试
 // 协议与双流流程见 docs/protocol.md“语音转写双向流”与“语音模式双向流”
 func (s *Service) OpenLive(ctx context.Context, request antigravity.LiveRequest) (*antigravity.LiveSession, error) {
-	model, err := s.model(antigravity.GenerateRequest{Model: request.Model, AccountID: request.AccountID, Accounts: request.Accounts})
+	model, err := s.requestModel(ctx, antigravity.GenerateRequest{Model: request.Model, AccountID: request.AccountID, Accounts: request.Accounts})
 	if err != nil {
 		return nil, err
 	}
+	scoped, err := bound(s.live.Load(), antigravity.GenerateRequest{AccountID: request.AccountID, Accounts: request.Accounts}, model)
+	if err != nil {
+		return nil, err
+	}
+	request.Accounts = scoped.Accounts
 	voice := model.Agent
 	if model.Kind != antigravity.KindTranscription && !voice {
 		var supported []string
@@ -47,6 +53,7 @@ func (s *Service) OpenLive(ctx context.Context, request antigravity.LiveRequest)
 		requestType = "voice"
 	}
 	tried := make(map[string]bool)
+	budget := newSwitchBudget(s.live.Load())
 	var last error
 	for attempts := 1; ; attempts++ {
 		lease, err := s.pool.Acquire(ctx, model.ID, "", skip(antigravity.GenerateRequest{AccountID: request.AccountID, Accounts: request.Accounts}, tried, s.store.Enabled), s.lowerTier(model))
@@ -64,6 +71,7 @@ func (s *Service) OpenLive(ctx context.Context, request antigravity.LiveRequest)
 		}
 		trace.SetAccount(lease.ID)
 		trace.SetUpstream(lease.Model.ID, lease.Model.QuotaGroup(), requestType)
+		s.touchUsed(lease.ID)
 		started := time.Now()
 		observer := s.observerModel(lease.ID)
 		session, err := openLive(ctx, current, lease.Model, voice, observer, request.Setup)
@@ -76,6 +84,7 @@ func (s *Service) OpenLive(ctx context.Context, request antigravity.LiveRequest)
 		if err == nil {
 			session.Account = lease.ID
 			if voice {
+				session.ModelConfigs = antigravity.VoiceModelConfigData(s.rawCatalog(lease.ID))
 				lease.Release()
 			}
 			session.Close = func(cause error) {
@@ -96,7 +105,7 @@ func (s *Service) OpenLive(ctx context.Context, request antigravity.LiveRequest)
 		if errors.As(err, &local) || ctx.Err() != nil {
 			return nil, err
 		}
-		if !s.fail(ctx, current, lease.Model, err, tier) || attempts >= accountLimit(err) {
+		if !s.fail(ctx, current, lease.Model, err, tier) || attempts >= accountLimit(err) || budget.spend(err) {
 			return nil, err
 		}
 		last = err
@@ -104,8 +113,8 @@ func (s *Service) OpenLive(ctx context.Context, request antigravity.LiveRequest)
 }
 
 // openLive 在账户上打开上游双向流，发出 setup 并读取第一条上游消息；语音模式先按官方顺序打开识别用户语音的转写模型流
-func openLive(ctx context.Context, current *account, model antigravity.CatalogModel, voice bool, observer string, setup func(antigravity.CatalogModel) ([][]byte, error)) (*antigravity.LiveSession, error) {
-	messages, err := setup(model)
+func openLive(ctx context.Context, current *account, model antigravity.CatalogModel, voice bool, observer string, setup func(antigravity.CatalogModel, antigravity.Device) ([][]byte, error)) (*antigravity.LiveSession, error) {
+	messages, err := setup(model, current.device)
 	if err != nil {
 		return nil, &Error{Status: http.StatusBadRequest, Message: err.Error()}
 	}
@@ -157,6 +166,13 @@ func openLive(ctx context.Context, current *account, model antigravity.CatalogMo
 	}
 	session.Stream = stream
 	return session, nil
+}
+
+// rawCatalog 返回账户最近一次 fetchAvailableModels 的原始 JSON 副本
+func (s *Service) rawCatalog(id string) []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return bytes.Clone(s.rawCatalogs[id])
 }
 
 // observerModel 返回账户目录中语音模式识别用户语音所用的转写模型

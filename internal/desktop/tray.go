@@ -12,16 +12,12 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
-	"time"
 
 	"github.com/Mag1cFall/Antigravity2API/internal/antigravity"
 	"github.com/Mag1cFall/Antigravity2API/internal/i18n"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 )
-
-// quotaInterval 是托盘额度摘要的刷新间隔
-const quotaInterval = time.Minute
 
 // localePrefix 为页面报告界面语言的消息前缀
 const localePrefix = "desktop:locale:"
@@ -41,7 +37,7 @@ func locale() string {
 	return value
 }
 
-// trayAccount 是托盘从 GET /api/accounts 读取的账户字段
+// trayAccount 是托盘使用的账户字段，与 GET /api/accounts 中的账户同形
 type trayAccount struct {
 	ID    string `json:"id"`
 	Label string `json:"label"`
@@ -53,12 +49,13 @@ type trayAccount struct {
 	Shared map[string][]string `json:"shared"`
 }
 
-// tray 是托盘图标与它的菜单，reread 让菜单立即按最新账户与界面语言重建，dark 为页面报告的界面配色是否为深色
+// tray 是托盘图标与它的菜单，reread 让菜单立即按最新账户与界面语言重建，dark 为页面报告的界面配色是否为深色，accounts 为服务最近一次给出的账户列表
 type tray struct {
-	app    *application.App
-	item   *application.SystemTray
-	reread chan struct{}
-	dark   atomic.Pointer[bool]
+	app      *application.App
+	item     *application.SystemTray
+	reread   chan struct{}
+	dark     atomic.Pointer[bool]
+	accounts atomic.Pointer[[]trayAccount]
 	// latest 是最近一次构建的菜单项，Windows 自绘菜单弹出时读取
 	latest atomic.Pointer[[]trayEntry]
 }
@@ -71,7 +68,7 @@ type trayEntry struct {
 	sub                []trayEntry
 }
 
-// addTray 创建托盘图标、绑定交互事件（见 attach）并定时按账户额度与界面语言重建菜单，菜单项见 docs/development.md「命令行版与桌面版」
+// addTray 创建托盘图标、绑定交互事件（见 attach），账户列表或界面语言变化时重建菜单，菜单项见 docs/development.md「命令行版与桌面版」
 // window 为 false 时菜单省略“显示窗口”项
 func addTray(app *application.App, options Options, page *url.URL, window bool, show func()) *tray {
 	uiLocale.Store(i18n.SystemLocale())
@@ -118,22 +115,27 @@ func addTray(app *application.App, options Options, page *url.URL, window bool, 
 	current.attach(show)
 	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		go func() {
-			client := &http.Client{Timeout: 10 * time.Second}
 			for {
-				if accounts, err := readAccounts(client, origin(page)); err == nil {
-					current.update(build(accounts))
+				if accounts := current.accounts.Load(); accounts != nil {
+					current.update(build(*accounts))
 				}
-				select {
-				case <-time.After(quotaInterval):
-				case <-current.reread:
-				}
+				<-current.reread
 			}
 		}()
 	})
 	return current
 }
 
-// rebuild 让菜单立即重新读取额度并重建
+// setAccounts 记下服务给出的账户列表（GET /api/accounts 中 accounts 数组的 JSON）并重建菜单
+func (t *tray) setAccounts(list []byte) {
+	var accounts []trayAccount
+	if json.Unmarshal(list, &accounts) == nil {
+		t.accounts.Store(&accounts)
+		t.rebuild()
+	}
+}
+
+// rebuild 让菜单按最新账户与界面语言立即重建
 func (t *tray) rebuild() {
 	select {
 	case t.reread <- struct{}{}:
@@ -156,23 +158,6 @@ func (t *tray) handle(message string) bool {
 		return true
 	}
 	return false
-}
-
-// readAccounts 经回环地址读取管理 API 的账户列表
-func readAccounts(client *http.Client, base string) ([]trayAccount, error) {
-	response, err := client.Get(base + "/api/accounts")
-	if err != nil {
-		return nil, err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET /api/accounts: %s", response.Status)
-	}
-	var body struct {
-		Accounts []trayAccount `json:"accounts"`
-	}
-	err = json.NewDecoder(response.Body).Decode(&body)
-	return body.Accounts, err
 }
 
 // quotaEntries 返回各额度组在已启用账户上的平均可用比例（同额度池的账户只计一次）与各账户额度子菜单，没有账户时没有子菜单

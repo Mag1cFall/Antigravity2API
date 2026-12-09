@@ -103,6 +103,7 @@ INFO  service  账户池刷新完成 | 耗时=40.272s
 | 检查上游拒绝句列表失败 | `检查上游拒绝句列表失败 \| 错误=...` | WARN | `service` |
 | 检查本程序在线更新失败 | `检查更新失败 \| 错误=...` | WARN | `service` |
 | 删除更新留下的旧版本失败 | `删除在线更新留下的旧版本失败 \| 错误=...` | WARN | `service` |
+| Windows 桌面版删除 v0.1.0 至 v0.1.6 写在 `RUNTIME_DIR/webview` 的 WebView2 数据目录失败 | `删除旧版本留下的浏览器数据目录失败 \| 错误=...` | WARN | `service` |
 | 重新初始化失败的账户 | `异常账户重新初始化完成 \| 重试=... \| 仍失败=...` | INFO | `service` |
 | 同步账户目录失败 | `读取账户目录失败 \| 错误=...` | WARN | `service` |
 | 账户目录有变化 | `账户目录已变化，刷新账户池` | INFO | `service` |
@@ -176,19 +177,19 @@ INFO  other@example.com    工具调用完成 | 状态=200 | 耗时=3.11s | 账�
 
 ## 流式等待
 
-请求等待生成开始、等待上游首个事件或事件流连续 15 秒没有新事件时写一条 WARN，之后每 30 秒再写一条（`已等待` 为实际等待时长）；等待结束时写结束或恢复日志：
+请求排队等待账户、已选定账户等待模型输出、等待上游首个事件或事件流连续 15 秒没有新事件时写一条进度日志，之后每 30 秒再写一条（`已等待` 为实际等待时长）；等待结束时写结束或继续输出日志：
 
-- 等待生成开始期间：尚未选定账户时写 `排队等待`，已选定账户时写 `请求准备等待`（刷新 token、读取项目等），准备完成后写 `请求准备结束`
-- 上游流期间：首事件前写 `上游首事件等待` / `上游首事件到达`，流中途停顿写 `事件流停顿` / `事件流恢复`
+- 尚未选定账户时以 WARN 写 `排队等待`；已选定账户后进入正常思考等待，以 INFO 写 `等待模型输出`，准备完成后写 `请求准备结束`
+- 上游流期间按模型思考中的正常沉默以 INFO 记录：首事件前写 `上游首事件等待` / `上游首事件到达`，流中等待写 `等待模型继续输出` / `模型继续输出`
 
 ```text
 WARN  request              排队等待 | 已等待=15s | 模型=gemini-3.8-flash-high
-WARN  account@example.com  请求准备等待 | 已等待=45s | 账户=account@example.com | 模型=gemini-3.8-flash-high
+INFO  account@example.com  等待模型输出 | 已等待=45s | 账户=account@example.com | 模型=gemini-3.8-flash-high
 INFO  account@example.com  请求准备结束 | 等待=52.310s | 模型=gemini-3.8-flash-high
-WARN  account@example.com  上游首事件等待 | 模型=gemini-3.8-flash-high | 已等待=15s
+INFO  account@example.com  上游首事件等待 | 模型=gemini-3.8-flash-high | 已等待=15s
 DEBUG account@example.com  上游首事件到达 | 模型=gemini-3.8-flash-high | 等待=21.448s | 事件=reasoning
-WARN  account@example.com  事件流停顿 | 模型=gemini-3.8-flash-high | 已等待=15s | 最近事件=text
-INFO  account@example.com  事件流恢复 | 模型=gemini-3.8-flash-high | 停顿=17.208s | 当前事件=text
+INFO  account@example.com  等待模型继续输出 | 模型=gemini-3.8-flash-high | 已等待=15s | 最近事件=reasoning
+INFO  account@example.com  模型继续输出 | 模型=gemini-3.8-flash-high | 等待=17.208s | 当前事件=text
 ```
 
 - 上游首事件与事件流的四条诊断只在客户端连接期间写出；客户端断开后服务继续读完上游事件流，账本记下完整用量

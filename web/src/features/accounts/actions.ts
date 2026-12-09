@@ -4,7 +4,7 @@ import {
   useMutationState,
   useQueryClient,
 } from '@tanstack/react-query'
-import { useCallback, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 
 import { toast } from '@/components/ui/toast'
 import { accountsKey } from '@/features/accounts/queries'
@@ -171,25 +171,115 @@ function batchRequest(kind: BatchKind, account: Account) {
   return kind === 'quota' ? refreshAccountQuota(account.id) : verifyAccount(account.id)
 }
 
-// useBatchAccounts 对多个账户逐个调用单账户接口，每个账户完成后更新列表，结束后汇总结果
+// AccountTask 是单个账户正在执行的刷新或重新初始化步骤与开始时间
+export interface AccountTask {
+  step: 'verify' | 'quota'
+  startedAt: number
+}
+
+// accountTasks 保存各账户正在进行的步骤，离开账户页后保留
+let accountTasks: ReadonlyMap<string, AccountTask> = new Map()
+
+// taskListeners 是订阅单账户进度的组件
+const taskListeners = new Set<() => void>()
+
+// setAccountTask 写入或清除一个账户的当前步骤并通知订阅组件
+function setAccountTask(id: string, task: AccountTask | undefined) {
+  const next = new Map(accountTasks)
+  if (task) next.set(id, task)
+  else next.delete(id)
+  accountTasks = next
+  for (const listener of taskListeners) listener()
+}
+
+// useAccountTasks 返回各账户正在进行的步骤与开始时间
+export function useAccountTasks() {
+  return useSyncExternalStore(
+    (listener) => {
+      taskListeners.add(listener)
+      return () => {
+        taskListeners.delete(listener)
+      }
+    },
+    () => accountTasks,
+  )
+}
+
+// pendingVerifyRecheck 保存点开验证链接、等待回到管理端时自动核对的账户 ID
+const pendingVerifyRecheck = new Set<string>()
+
+// markVerifyOpened 记下用户打开了该账户的验证页面，回到管理端时自动核对一次状态
+export function markVerifyOpened(id: string) {
+  pendingVerifyRecheck.add(id)
+}
+
+// useVerifyReturnCheck 在用户从验证页切回管理端窗口或标签页时，自动重新核对点过验证链接的账户
+export function useVerifyReturnCheck(accounts: Account[], onVerify: (account: Account) => void) {
+  useEffect(() => {
+    const check = () => {
+      if (document.visibilityState === 'hidden' || pendingVerifyRecheck.size === 0) return
+      const ids = [...pendingVerifyRecheck]
+      pendingVerifyRecheck.clear()
+      for (const id of ids) {
+        const account = accounts.find((item) => item.id === id)
+        if (account?.state === 'error') onVerify(account)
+      }
+    }
+    window.addEventListener('focus', check)
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      window.removeEventListener('focus', check)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [accounts, onVerify])
+}
+
+// BatchProgress 是批量操作的实时进度
+export interface BatchProgress {
+  kind: BatchKind
+  done: number
+  total: number
+}
+
+// useBatchAccounts 并发（上限 refreshWorkers）调用单账户接口，每个账户完成后更新列表与进度，结束后汇总结果
 export function useBatchAccounts() {
   const m = useMessages('accounts')
   const client = useQueryClient()
+  const [progress, setProgress] = useState<BatchProgress>()
   const actionName: Record<BatchKind, string> = {
     enable: m.batchEnable,
     disable: m.batchDisable,
     quota: m.batchRefresh,
     verify: m.batchVerify,
   }
-  return useMutation({
+  const mutation = useMutation({
     mutationFn: async ({ kind, accounts }: { kind: BatchKind; accounts: Account[] }) => {
+      const queue = [...accounts]
       const failed: string[] = []
-      for (const account of accounts) {
-        try {
-          replaceAccount(client, await batchRequest(kind, account))
-        } catch (error) {
-          failed.push(account.id + ': ' + errorMessage(error))
+      let done = 0
+      setProgress({ kind, done: 0, total: accounts.length })
+      const work = async () => {
+        for (let account = queue.shift(); account; account = queue.shift()) {
+          const id = account.id
+          if (kind === 'quota' || kind === 'verify') {
+            setAccountTask(id, { step: kind, startedAt: Date.now() })
+          }
+          try {
+            replaceAccount(client, await batchRequest(kind, account))
+          } catch (error) {
+            failed.push(id + ': ' + errorMessage(error))
+          } finally {
+            if (kind === 'quota' || kind === 'verify') setAccountTask(id, undefined)
+          }
+          done += 1
+          setProgress({ kind, done, total: accounts.length })
         }
+      }
+      const workers = Math.min(refreshWorkers, Math.max(1, accounts.length))
+      try {
+        await Promise.all(Array.from({ length: workers }, work))
+      } finally {
+        setProgress(undefined)
       }
       return { kind, total: accounts.length, failed }
     },
@@ -206,15 +296,23 @@ export function useBatchAccounts() {
       })
     },
   })
+  return { ...mutation, progress }
 }
 
-// useVerifyAccount 重新初始化需要验证或异常的账户
+// useVerifyAccount 重新初始化需要验证或异常的账户，记录步骤与耗时
 export function useVerifyAccount() {
   const m = useMessages('accounts')
   const client = useQueryClient()
   return useMutation({
     mutationKey: verifyKey,
-    mutationFn: (account: Account) => verifyAccount(account.id),
+    mutationFn: async (account: Account) => {
+      setAccountTask(account.id, { step: 'verify', startedAt: Date.now() })
+      try {
+        return await verifyAccount(account.id)
+      } finally {
+        setAccountTask(account.id, undefined)
+      }
+    },
     onSuccess: (result) => {
       replaceAccount(client, result)
       toast({ tone: 'success', title: fill(m.verified, { email: result.id }) })
@@ -306,13 +404,20 @@ export function quotaFailure(refresh: QuotaRefresh, account: Account) {
   return failure && failure.quotaAt === account.quota_at ? failure.message : undefined
 }
 
-// useRefreshQuota 实时读取一个账户的额度
+// useRefreshQuota 实时读取一个账户的额度，记录步骤与耗时
 export function useRefreshQuota() {
   const m = useMessages('accounts')
   const client = useQueryClient()
   return useMutation({
     mutationKey: quotaKey,
-    mutationFn: (account: Account) => refreshAccountQuota(account.id),
+    mutationFn: async (account: Account) => {
+      setAccountTask(account.id, { step: 'quota', startedAt: Date.now() })
+      try {
+        return await refreshAccountQuota(account.id)
+      } finally {
+        setAccountTask(account.id, undefined)
+      }
+    },
     onSuccess: (result, account) => {
       recordQuotaResult(client, account, { account: result })
       toast({ tone: 'success', title: fill(m.quotaRefreshed, { email: result.id }) })
@@ -371,13 +476,19 @@ export function useRefreshAll() {
             running: new Set(current.running).add(id),
           }))
           try {
-            if (account.state === 'error') await verifyAccount(id)
+            if (account.state === 'error') {
+              setAccountTask(id, { step: 'verify', startedAt: Date.now() })
+              await verifyAccount(id)
+            }
+            setAccountTask(id, { step: 'quota', startedAt: Date.now() })
             const result = await refreshAccountQuota(id)
             recordQuotaResult(client, account, { account: result })
           } catch (error) {
             const message = errorMessage(error)
             failures.push([id, message])
             recordQuotaResult(client, account, { error: message })
+          } finally {
+            setAccountTask(id, undefined)
           }
           updateRefresh((current) => ({
             done: current.done + 1,
@@ -454,9 +565,10 @@ export function useAccountRemoval() {
         })
       }
       setHidden((current) => new Set([...current, ...ids]))
-      const timer = setTimeout(() => {
+      const commitDelete = () => {
         for (const account of accounts) {
           if (!pending.has(account.id)) continue
+          pending.delete(account.id)
           pendingRemovals.delete(account.id)
           api(accountPath(account.id), { method: 'DELETE' })
             .then(() => client.invalidateQueries({ queryKey: accountsKey }))
@@ -471,18 +583,18 @@ export function useAccountRemoval() {
               })
             })
         }
-      }, 5000)
+      }
       toast({
         tone: 'success',
         title:
           accounts.length === 1
             ? fill(m.deleted, { email: ids[0] ?? '' })
             : fill(m.deletedMany, { count: accounts.length }),
+        onCommit: commitDelete,
         action: {
           label: m.undo,
           onClick: () => {
-            clearTimeout(timer)
-            for (const id of pending) keep(id)
+            for (const id of [...pending]) keep(id)
           },
         },
       })

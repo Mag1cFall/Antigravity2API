@@ -710,9 +710,15 @@ func anthropicParts(raw json.RawMessage) ([]antigravity.Part, error) {
 	return parts, nil
 }
 
-// mapAnthropicTools 转换工具与 tool_choice：客户端工具与自定义工具为函数声明，web_search 为 Google 搜索，其余服务端工具不声明
+// mapAnthropicTools 转换工具与 tool_choice：客户端工具与自定义工具为函数声明，web_search 为 Google 搜索，其余服务端工具不声明；tool_choice 指定 web_search 时本次只开 Google 搜索
 func mapAnthropicTools(tools []anthropicTool, choice json.RawMessage) (antigravity.Tools, error) {
+	config, err := anthropicToolChoice(choice)
+	if err != nil {
+		return antigravity.Tools{}, err
+	}
 	var mapped antigravity.Tools
+	// searchChosen 表示 tool_choice 指定的是 web_search 服务端工具
+	searchChosen := false
 	for _, tool := range tools {
 		typeName := strings.ToLower(tool.Type)
 		switch {
@@ -736,6 +742,7 @@ func mapAnthropicTools(tools []anthropicTool, choice json.RawMessage) (antigravi
 				return antigravity.Tools{}, err
 			}
 			mapped.GoogleSearch, mapped.Search = json.RawMessage(`{}`), search
+			searchChosen = searchChosen || slices.Equal(config.AllowedFunctionNames, []string{tool.Name})
 		case strings.HasPrefix(typeName, "web_fetch_"), strings.HasPrefix(typeName, "code_execution_"),
 			strings.HasPrefix(typeName, "tool_search_tool_"), strings.HasPrefix(typeName, "advisor_"), strings.Contains(typeName, "toolset"):
 		case typeName == "", typeName == "custom":
@@ -759,15 +766,22 @@ func mapAnthropicTools(tools []anthropicTool, choice json.RawMessage) (antigravi
 			return antigravity.Tools{}, fmt.Errorf("unsupported tool type %q", tool.Type)
 		}
 	}
-	config, err := anthropicToolChoice(choice)
-	if err != nil {
-		return antigravity.Tools{}, err
+	if searchChosen {
+		mapped.Functions, config.AllowedFunctionNames = nil, nil
 	}
-	mapped.ToolConfig = config
+	mapped.ToolConfig = searchOnlyChoice(config, mapped)
 	if mapped.Functions, err = upstreamFunctions(mapped.Functions); err != nil {
 		return antigravity.Tools{}, err
 	}
 	return mapped, nil
+}
+
+// searchOnlyChoice 返回只开 Google 搜索、没有函数时的工具选择：要求调用工具改为 auto，由模型发起搜索；上游的强制调用只作用于函数
+func searchOnlyChoice(config antigravity.ToolConfig, tools antigravity.Tools) antigravity.ToolConfig {
+	if config.Mode == "required" && len(tools.Functions) == 0 && len(config.AllowedFunctionNames) == 0 && len(tools.GoogleSearch) > 0 {
+		config.Mode = "auto"
+	}
+	return config
 }
 
 // anthropicClientTool 将 Anthropic 定义的客户端工具映射为固定参数的函数声明

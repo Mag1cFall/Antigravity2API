@@ -10,6 +10,7 @@ const tierClass = {
   ultra: 'bg-violet-soft text-violet',
   ultraLite: 'bg-violet-soft text-violet',
   pro: 'bg-info-soft text-primary',
+  plus: 'bg-success-soft text-success-text',
   free: 'bg-muted text-foreground-muted',
   unknown: 'bg-muted text-foreground-subtle',
 }
@@ -22,6 +23,7 @@ export function TierBadge({ tier }: { tier: string }) {
     ultra: m.tierUltra,
     ultraLite: m.tierUltraLite,
     pro: m.tierPro,
+    plus: m.tierPlus,
     free: m.tierFree,
     unknown: m.tierUnknown,
   }[kind]
@@ -33,7 +35,7 @@ export function TierBadge({ tier }: { tier: string }) {
           tierClass[kind]
         }
       >
-        {(kind === 'ultra' || kind === 'ultraLite' || kind === 'pro') && (
+        {(kind === 'ultra' || kind === 'ultraLite' || kind === 'pro' || kind === 'plus') && (
           <Gem size={12} aria-hidden />
         )}
         {label}

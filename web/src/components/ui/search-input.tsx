@@ -26,6 +26,21 @@ export function SearchInput({
         type="search"
         className={filled ? 'pr-8 pl-8' : 'pr-8 pl-8 max-sm:pr-3 pointer-coarse:pr-3'}
         {...props}
+        onKeyDown={(event) => {
+          props.onKeyDown?.(event)
+          if (event.defaultPrevented || event.key !== 'Escape') return
+          const input = event.currentTarget
+          window.setTimeout(() => {
+            if (input.value) {
+              Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+                input,
+                '',
+              )
+              input.dispatchEvent(new Event('input', { bubbles: true }))
+            }
+            input.blur()
+          }, 0)
+        }}
       />
       {filled ? (
         <button

@@ -58,21 +58,23 @@ func (p *releaseProvider) Check(context.Context, wailsupdater.CheckRequest) (*wa
 	}, nil
 }
 
-// Download 下载并按发行版本记录的 SHA-256 校验发行包，Windows 与 Linux 写出其中的可执行文件，macOS 写出整个 tar.gz
+// Download 下载发行包，Windows 与 Linux 边解压边写出其中的可执行文件，macOS 写出整个 tar.gz
 func (p *releaseProvider) Download(ctx context.Context, _ *wailsupdater.Release, dst io.Writer, onProgress func(written, total int64)) error {
 	name := releasePackage(p.release.TagName)
-	payload, err := p.updater.download(ctx, p.release, name)
+	archive, err := p.updater.download(ctx, p.release, name)
 	if err != nil {
 		return err
 	}
+	payload, size := io.NopCloser(bytes.NewReader(archive)), int64(len(archive))
 	if runtime.GOOS != "darwin" {
-		if payload, err = extractExecutable(payload, name, executableName()); err != nil {
+		if payload, size, err = openExecutable(archive, name, executableName()); err != nil {
 			return err
 		}
 	}
+	defer payload.Close()
 	slog.Info("在线更新 | 阶段=2/2 暂存新版本 | 版本="+p.release.TagName, "source", "service")
-	written, err := io.Copy(dst, bytes.NewReader(payload))
-	onProgress(written, int64(len(payload)))
+	written, err := io.Copy(dst, payload)
+	onProgress(written, size)
 	if err != nil {
 		return fmt.Errorf("暂存新版本: %w", err)
 	}

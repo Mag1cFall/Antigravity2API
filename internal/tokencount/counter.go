@@ -128,6 +128,9 @@ var pdfPage = regexp.MustCompile(`/Type\s*/Page\b`)
 
 // Text 返回文本按模型族分词的 token 数：Claude 族为 cl100k_base，GPT-OSS 族为 o200k_base，其余为 Gemma 3
 func Text(provider, value string) int64 {
+	if value == "" {
+		return 0
+	}
 	switch provider {
 	case antigravity.ProviderAnthropic:
 		return int64(len(claudeEncoding().EncodeOrdinary(value)))
@@ -202,14 +205,23 @@ func Signature(provider, signature string) int64 {
 // Media 返回一个内联媒体计入 promptTokenCount 的 token 数，各模型族的图片与 PDF 计数规则见 docs/protocol.md「非流式与计数」
 // 不支持的媒体类型、模型族或无法读取尺寸的图片返回 0
 func Media(provider string, blob antigravity.WireBlob) int64 {
-	pdf := blob.MIMEType == "application/pdf"
-	pages := int64(max(1, len(pdfPage.FindAll(blob.Data, -1))))
-	switch {
-	case provider == antigravity.ProviderGoogle && strings.HasPrefix(blob.MIMEType, "image/"):
+	if blob.MIMEType == "application/pdf" {
+		pages := int64(max(1, len(pdfPage.FindAll(blob.Data, -1))))
+		switch provider {
+		case antigravity.ProviderGoogle:
+			return pages * geminiPDFPage
+		case antigravity.ProviderAnthropic:
+			return claudePDFFile + pages*claudePDFPage
+		}
+		return 0
+	}
+	if !strings.HasPrefix(blob.MIMEType, "image/") {
+		return 0
+	}
+	switch provider {
+	case antigravity.ProviderGoogle:
 		return geminiImageTokens
-	case provider == antigravity.ProviderGoogle && pdf:
-		return pages * geminiPDFPage
-	case provider == antigravity.ProviderAnthropic && strings.HasPrefix(blob.MIMEType, "image/"):
+	case antigravity.ProviderAnthropic:
 		config, _, err := image.DecodeConfig(bytes.NewReader(blob.Data))
 		if err != nil {
 			return 0
@@ -219,8 +231,6 @@ func Media(provider string, blob antigravity.WireBlob) int64 {
 			width, height = width*claudeImageEdge/long, height*claudeImageEdge/long
 		}
 		return int64(math.Ceil(width/claudeImagePatch) * math.Ceil(height/claudeImagePatch))
-	case provider == antigravity.ProviderAnthropic && pdf:
-		return claudePDFFile + pages*claudePDFPage
 	}
 	return 0
 }

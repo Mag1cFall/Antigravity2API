@@ -80,16 +80,17 @@ func (h *hub) publish(item event) {
 	h.publishLocked(item)
 }
 
-// setAccounts 更新账户列表，内容变化时分发
-func (h *hub) setAccounts(accounts []account) {
+// setAccounts 更新账户列表，内容变化时分发并返回列表的 JSON，未变化时返回 nil
+func (h *hub) setAccounts(accounts []account) []byte {
 	encoded, _ := json.Marshal(accounts)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if bytes.Equal(h.encoded, encoded) {
-		return
+		return nil
 	}
 	h.accounts, h.encoded = &event{Type: "accounts", Data: accounts}, encoded
 	h.publishLocked(*h.accounts)
+	return encoded
 }
 
 // log 保存一条日志并分发
@@ -103,11 +104,11 @@ func (h *hub) log(entry requestdb.Log) {
 	h.publishLocked(event{Type: "log", Data: entry})
 }
 
-// clearLogs 清空内存中的日志
-func (h *hub) clearLogs() {
+// clearLogs 删除内存中 before 时刻及之前的日志
+func (h *hub) clearLogs(before time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.logs = nil
+	h.logs = slices.DeleteFunc(h.logs, func(entry requestdb.Log) bool { return !entry.Time.After(before) })
 }
 
 // track 登记进行中的请求，供列表与停止使用
@@ -117,9 +118,14 @@ func (h *hub) track(id string, active *activeRequest) {
 	h.active[id] = active
 }
 
-// begin 分发进行中请求的记录：生成开始时与执行账户变化时
+// begin 分发进行中请求的记录：生成开始时与执行账户变化时；请求已结束移出 active 时丢弃迟到推送
 func (h *hub) begin(row requestdb.Row) {
-	h.publish(event{Type: "request", Data: row})
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.active[row.ID]; !ok {
+		return
+	}
+	h.publishLocked(event{Type: "request", Data: row})
 }
 
 // end 移除进行中的请求并分发结束记录
@@ -288,7 +294,7 @@ func (handler *logHandler) Handle(ctx context.Context, record slog.Record) error
 		attr.Key = handler.prefix + attr.Key
 		return visit(attr)
 	})
-	if id := logging.RequestID(ctx); id != "" {
+	if id := logging.RequestID(ctx); id != "" && (isRecorded(ctx) || requestdb.TraceFrom(ctx) != nil) {
 		entry.RequestID = id
 	}
 	if len(attrs) != 0 {

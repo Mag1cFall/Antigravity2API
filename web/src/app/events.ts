@@ -2,18 +2,24 @@ import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-quer
 import { useEffect } from 'react'
 
 import { invalidate, requestDependents } from '@/app/sync'
-import { accountsKey, loginFailuresKey, loginKey, loginsKey } from '@/features/accounts/queries'
+import {
+  accountsKey,
+  loginCompletedKey,
+  loginFailuresKey,
+  loginKey,
+  loginsKey,
+} from '@/features/accounts/queries'
 import type { Account, Login } from '@/features/accounts/types'
 import type { LogEntry } from '@/features/logs/types'
 import type { RequestRecord } from '@/features/requests/types'
+import { statusKey, statusQueryOptions } from '@/features/service/queries'
 import type { Status } from '@/features/service/types'
-import { api } from '@/lib/api'
 
 // logsKey 保存事件流推送的服务日志，最多 2000 条，写入时不做结构共享，没有页面订阅时也保留
 export const logsKey = ['logs'] as const
 
 // runningKey 保存事件流推送的进行中请求
-const runningKey = ['requests-running'] as const
+export const runningKey = ['requests-running'] as const
 
 // connectionKey 保存事件流的连接状态：connecting 为尚未收完初始快照，open 为已收完初始快照，closed 为已断开
 const connectionKey = ['events', 'connection'] as const
@@ -24,8 +30,9 @@ type Connection = 'connecting' | 'open' | 'closed'
 // reconnectDelay 是事件流被服务拒绝后重新连接的间隔
 const reconnectDelay = 3000
 
-// maxLogs 是页面保留的日志条数
+// maxLogs 是页面保留的日志条数上限，超出 maxLogs + trimSlack 时成批裁回 maxLogs，避免每来一条都前移整张虚拟列表索引
 const maxLogs = 2000
+const trimSlack = 400
 
 // refreshWindow 是请求结束后重新读取请求记录与用量的最短间隔
 const refreshWindow = 1000
@@ -74,8 +81,13 @@ function refreshRequests(client: QueryClient) {
   }, refreshWindow)
 }
 
-// apply 把一条管理事件写入对应的查询缓存；snapshot 存在时日志与进行中的请求先收进初始快照，收到 ready 时一次写入
-function apply(client: QueryClient, event: AdminEvent, snapshot: Snapshot | undefined) {
+// apply 把一条管理事件写入对应的查询缓存；snapshot 存在时日志与进行中的请求先收进初始快照，收到 ready 时一次写入；非快照日志先放进 queue 批量合入
+function apply(
+  client: QueryClient,
+  event: AdminEvent,
+  snapshot: Snapshot | undefined,
+  enqueueLog: (entry: LogEntry) => void,
+) {
   switch (event.type) {
     case 'accounts':
       client.setQueryData(accountsKey, { accounts: event.data })
@@ -85,16 +97,13 @@ function apply(client: QueryClient, event: AdminEvent, snapshot: Snapshot | unde
         snapshot.logs.push(event.data)
         break
       }
-      client.setQueryData<LogEntry[]>(logsKey, (logs = []) =>
-        logs.length >= maxLogs
-          ? [...logs.slice(logs.length - maxLogs + 1), event.data]
-          : [...logs, event.data],
-      )
+      enqueueLog(event.data)
       break
     case 'request': {
       const record = event.data
       if (snapshot) {
-        snapshot.running.push(record)
+        snapshot.running = snapshot.running.filter((item) => item.id !== record.id)
+        if (record.state === 'running') snapshot.running.push(record)
         break
       }
       client.setQueryData<RequestRecord[]>(runningKey, (running = []) => {
@@ -111,7 +120,16 @@ function apply(client: QueryClient, event: AdminEvent, snapshot: Snapshot | unde
         client.getQueryData<Login[]>(loginsKey)?.some((item) => item.id === login.id)
       client.setQueryData(loginKey(login.id), login)
       if (login.state === 'failed' && known) {
-        client.setQueryData<Login[]>(loginFailuresKey, (failures = []) => [...failures, login])
+        client.setQueryData<Login[]>(loginFailuresKey, (failures = []) => [
+          ...failures.filter((item) => item.id !== login.id),
+          login,
+        ])
+      }
+      if (login.state === 'completed' && known) {
+        client.setQueryData<Login[]>(loginCompletedKey, (completed = []) => [
+          ...completed.filter((item) => item.id !== login.id),
+          login,
+        ])
       }
       void client.invalidateQueries({ queryKey: loginsKey })
       break
@@ -126,37 +144,90 @@ function apply(client: QueryClient, event: AdminEvent, snapshot: Snapshot | unde
   }
 }
 
-// useAdminEvents 订阅管理事件流，收到 ready 时把初始快照写入缓存（日志接在页面已有的日志之后），断开后由浏览器自动重连并重新收到初始快照，服务以错误状态拒绝时 3 秒后重新连接；重连后服务版本变化时（在线更新重启）刷新页面
+// useAdminEvents 订阅管理事件流，收到 ready 时把初始快照写入缓存（日志接在页面已有的日志之后），实时日志按帧批量合入以减少重渲染；重连后服务版本变化时（在线更新重启）刷新页面
 export function useAdminEvents(enabled: boolean) {
   const client = useQueryClient()
   useEffect(() => {
     if (!enabled) return
-    let version = ''
+    let version = client.getQueryData<Status>(statusKey)?.version ?? ''
+    let openedOnce = false
     let snapshot: Snapshot | undefined
     let source: EventSource
     let timer: ReturnType<typeof setTimeout> | undefined
+    let disconnectTimer: ReturnType<typeof setTimeout> | undefined
+    let pendingLogs: LogEntry[] = []
+    let flushFrame = 0
+    let flushTimer: ReturnType<typeof setTimeout> | undefined
+
+    const flushLogs = () => {
+      flushFrame = 0
+      if (flushTimer !== undefined) {
+        clearTimeout(flushTimer)
+        flushTimer = undefined
+      }
+      if (pendingLogs.length === 0) return
+      const batch = pendingLogs
+      pendingLogs = []
+      client.setQueryData<LogEntry[]>(logsKey, (logs = []) => {
+        const combined = logs.length === 0 ? batch : [...logs, ...batch]
+        return combined.length > maxLogs + trimSlack
+          ? combined.slice(combined.length - maxLogs)
+          : combined
+      })
+    }
+
+    const enqueueLog = (entry: LogEntry) => {
+      pendingLogs.push(entry)
+      if (flushFrame !== 0 || flushTimer !== undefined) return
+      if (document.visibilityState === 'visible' && typeof requestAnimationFrame === 'function') {
+        flushFrame = requestAnimationFrame(flushLogs)
+      } else {
+        flushTimer = setTimeout(flushLogs, 80)
+      }
+    }
+
     const connect = () => {
       source = new EventSource('/api/events')
       source.onopen = () => {
+        if (disconnectTimer !== undefined) {
+          clearTimeout(disconnectTimer)
+          disconnectTimer = undefined
+        }
+        flushLogs()
         snapshot = { logs: [], running: [] }
-        void api<Status>('/api/status').then((status) => {
+        const reconnected = openedOnce
+        openedOnce = true
+        const fetchStatus = reconnected
+          ? client.query({ ...statusQueryOptions, staleTime: 0 })
+          : client.query(statusQueryOptions)
+        void fetchStatus.then((status) => {
           if (version && status.version !== version) window.location.reload()
           version = status.version
         })
       }
       source.onerror = () => {
-        client.setQueryData<Connection>(connectionKey, 'closed')
+        if (!openedOnce) {
+          client.setQueryData<Connection>(connectionKey, 'closed')
+        } else {
+          disconnectTimer ??= setTimeout(() => {
+            disconnectTimer = undefined
+            client.setQueryData<Connection>(connectionKey, 'closed')
+          }, reconnectDelay)
+        }
         if (source.readyState === EventSource.CLOSED) timer = setTimeout(connect, reconnectDelay)
       }
       source.onmessage = (message: MessageEvent<string>) => {
         const event = JSON.parse(message.data) as AdminEvent
-        apply(client, event, snapshot)
+        apply(client, event, snapshot, enqueueLog)
         if (event.type === 'ready') snapshot = undefined
       }
     }
     connect()
     return () => {
       clearTimeout(timer)
+      clearTimeout(disconnectTimer)
+      if (flushFrame !== 0) cancelAnimationFrame(flushFrame)
+      clearTimeout(flushTimer)
       source.close()
     }
   }, [client, enabled])

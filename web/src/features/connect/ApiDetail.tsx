@@ -3,7 +3,7 @@ import type { ReactNode } from 'react'
 
 import { CodeBlock } from '@/components/ui/code-block'
 import { CopyButton } from '@/components/ui/copy-button'
-import { useApiKeys } from '@/features/connect/ApiKeys'
+import { maskKey, useApiKeys } from '@/features/connect/ApiKeys'
 import { address, curl, type Param, type Route, serviceOrigin } from '@/features/connect/endpoints'
 import { useModels } from '@/features/models/queries'
 import { kindOf, type ModelKind } from '@/features/models/types'
@@ -37,7 +37,13 @@ export function useExampleInputs() {
       kind === 'chat' ? matched.find((model) => model.id.includes('flash')) : undefined
     return (preferred ?? matched[0])?.id ?? m.modelPlaceholder
   }
-  return { origin: serviceOrigin(), apiKey: keys[0] ?? 'antigravity2api', modelFor }
+  const first = keys[0]
+  return {
+    origin: serviceOrigin(),
+    apiKey: first ?? 'antigravity2api',
+    displayKey: first ? maskKey(first) : 'antigravity2api',
+    modelFor,
+  }
 }
 
 // Section 是详情中带小标题的一节
@@ -85,16 +91,19 @@ export function RouteDetail({
   route,
   protocol,
   auth,
+  displayAuth,
   model,
   origin,
 }: {
   route: Route
   protocol: string
   auth: string[]
+  displayAuth?: string[]
   model: string
   origin: string
 }) {
   const m = useMessages('connect')
+  const shownAuth = displayAuth ?? auth
   const urls = [route.path, ...(route.alias ? [route.alias] : [])].map(
     (path) => origin + address({ ...route, path }),
   )
@@ -118,7 +127,7 @@ export function RouteDetail({
       </Section>
       <Section title={m.auth}>
         <ul className="flex flex-col gap-1">
-          {auth.map((header) => (
+          {shownAuth.map((header) => (
             <li key={header}>
               <code className="font-mono text-xs wrap-anywhere select-all">{header}</code>
             </li>
@@ -129,7 +138,8 @@ export function RouteDetail({
         <ParamList params={route.params} />
       </Section>
       <CodeBlock
-        code={curl(route, origin, auth, model)}
+        code={curl(route, origin, shownAuth, model)}
+        copyValue={curl(route, origin, auth, model)}
         title={m.example}
         copyLabel={m.copy}
         copiedLabel={m.copied}

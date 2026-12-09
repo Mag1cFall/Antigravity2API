@@ -1,7 +1,7 @@
 package prompt
 
 // officialTools 为官方客户端 agent 请求声明的工具名，顺序同请求的 tools
-var officialTools = []tool{"read_file", "run_command", "list_plugin_accounts", "manage_task", "send_message", "schedule", "invoke_subagent", "define_subagent", "manage_subagents", "write_file", "edit_file", "search_web", "search_marketplace", "swarm", "ask_question"}
+var officialTools = []tool{"read_file", "run_command", "list_plugin_accounts", "manage_task", "update_focus", "update_steps", "send_message", "schedule", "invoke_subagent", "define_subagent", "manage_subagents", "write_file", "edit_file", "search_web", "run_workflow", "search_marketplace", "swarm", "ask_question"}
 
 // templateData 为服务端段模板的数据：官方段模板的数据与官方客户端 agent 请求的执行配置
 type templateData struct {

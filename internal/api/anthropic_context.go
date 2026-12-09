@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -65,6 +66,9 @@ type anthropicBlockHead struct {
 // anthropicCompactedMessages 丢弃最后一个 compaction 块之前的全部内容，摘要成为首个 user 消息
 func anthropicCompactedMessages(messages []anthropicMessage) []anthropicMessage {
 	for index := len(messages) - 1; index >= 0; index-- {
+		if !bytes.Contains(messages[index].Content, []byte(`"compaction"`)) {
+			continue
+		}
 		var blocks []json.RawMessage
 		if json.Unmarshal(messages[index].Content, &blocks) != nil {
 			continue
@@ -322,27 +326,15 @@ func (s *server) compactAnthropic(ctx context.Context, request anthropicRequest,
 	if instructions == "" {
 		instructions = anthropicCompactionPrompt
 	}
-	summarize := *generate
-	summarize.Contents = append(slices.Clone(generate.Contents), antigravity.Content{Role: antigravity.RoleUser, Parts: []antigravity.Part{{Text: instructions}}})
-	summarize.Tools.ToolConfig.Mode = "none"
-	summarize.Unary = true
-	events, err := s.service.Generate(ctx, summarize)
+	summary, usage, err := s.generateCompactionSummary(ctx, *generate, instructions)
 	if err != nil {
 		return nil, err
 	}
-	result, err := consumeEvents(ctx, events, nil)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.EqualFold(result.finishReason, "stop") {
-		return nil, fmt.Errorf("compaction summary finished with %s", result.finishReason)
-	}
-	summary := strings.TrimSpace(result.text.String())
 	if start, end := strings.Index(summary, "<summary>"), strings.LastIndex(summary, "</summary>"); start >= 0 && end > start {
 		summary = strings.TrimSpace(summary[start+len("<summary>") : end])
 	}
 	generate.Contents = []antigravity.Content{{Role: antigravity.RoleUser, Parts: []antigravity.Part{{Text: fmt.Sprintf(compactionSummaryContext, summary)}}}}
-	return &anthropicCompaction{summary: summary, usage: result.usage, pause: edit.PauseAfterCompaction}, nil
+	return &anthropicCompaction{summary: summary, usage: usage, pause: edit.PauseAfterCompaction}, nil
 }
 
 // block 返回压缩摘要的 compaction 内容块

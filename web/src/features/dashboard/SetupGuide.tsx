@@ -13,6 +13,7 @@ import {
 } from '@/features/accounts/AddAccountDialog'
 import { ApiKeyList } from '@/features/connect/ApiKeys'
 import { ClientConfigs } from '@/features/connect/ClientConfigs'
+import { ConnectionTest } from '@/features/connect/ConnectionTest'
 import { EndpointList } from '@/features/connect/EndpointList'
 import { markProgress } from '@/features/connect/progress'
 import { fill, useMessages } from '@/lib/i18n'
@@ -152,9 +153,12 @@ export function SetupGuide({ steps, onEnter }: { steps: SetupSteps; onEnter: () 
         <AccountMethods />
       </Step>
       <Step index={2} done={steps.endpoint} title={m.stepEndpoint} hint={m.stepEndpointHint}>
-        <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
-          <EndpointList />
-          <ApiKeyList />
+        <div className="flex flex-col gap-4">
+          <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
+            <EndpointList />
+            <ApiKeyList />
+          </div>
+          <ConnectionTest />
         </div>
       </Step>
       <Step index={3} done={steps.client} title={m.stepClient} hint={m.stepClientHint}>

@@ -24,6 +24,8 @@ const (
 	QuotaGroupArgon = "gemini-argon-wtu"
 	// KindImage 为 imageGenerationModelIds 中的图像生成模型
 	KindImage = "image"
+	// DefaultImageModel 为可用账户目录中没有图像生成模型时官方 2.39.0 回退使用的默认图像模型
+	DefaultImageModel = "gemini-3.1-flash-image"
 	// KindTranscription 为 audioTranscriptionModelIds 中的语音转写模型
 	KindTranscription = "transcription"
 )
@@ -36,24 +38,24 @@ type QuotaInfo struct {
 
 // CatalogModel 表示 fetchAvailableModels 返回的一个模型
 type CatalogModel struct {
-	ID                       string     `json:"-"`
-	Model                    string     `json:"model"`
-	DisplayName              string     `json:"displayName"`
-	APIProvider              string     `json:"apiProvider"`
-	ModelProvider            string     `json:"modelProvider"`
-	MaxOutputTokens          int64      `json:"maxOutputTokens"`
-	MaxTokens                int64      `json:"maxTokens"`
-	ThinkingLevel            int        `json:"thinkingLevel"`
-	ThinkingBudget           *int64     `json:"thinkingBudget"`
-	SupportsThinking         bool       `json:"supportsThinking"`
-	SupportsImages           bool       `json:"supportsImages"`
-	SupportsVideo            bool       `json:"supportsVideo"`
-	TagDescription           string     `json:"tagDescription"`
-	IsInternal               bool       `json:"isInternal"`
-	RequiresLeadInGeneration bool       `json:"requiresLeadInGeneration"`
-	TabJumpPrintLineRange    bool       `json:"tabJumpPrintLineRange"`
-	Disabled                 bool       `json:"disabled"`
-	QuotaInfo                QuotaInfo  `json:"quotaInfo"`
+	ID                       string    `json:"-"`
+	Model                    string    `json:"model"`
+	DisplayName              string    `json:"displayName"`
+	APIProvider              string    `json:"apiProvider"`
+	ModelProvider            string    `json:"modelProvider"`
+	MaxOutputTokens          int64     `json:"maxOutputTokens"`
+	MaxTokens                int64     `json:"maxTokens"`
+	ThinkingLevel            int       `json:"thinkingLevel"`
+	ThinkingBudget           *int64    `json:"thinkingBudget"`
+	SupportsThinking         bool      `json:"supportsThinking"`
+	SupportsImages           bool      `json:"supportsImages"`
+	SupportsVideo            bool      `json:"supportsVideo"`
+	TagDescription           string    `json:"tagDescription"`
+	IsInternal               bool      `json:"isInternal"`
+	RequiresLeadInGeneration bool      `json:"requiresLeadInGeneration"`
+	TabJumpPrintLineRange    bool      `json:"tabJumpPrintLineRange"`
+	Disabled                 bool      `json:"disabled"`
+	QuotaInfo                QuotaInfo `json:"quotaInfo"`
 	ModelExperiments         struct {
 		Experiments map[string]ModelExperiment `json:"experiments"`
 	} `json:"modelExperiments"`

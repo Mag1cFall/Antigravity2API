@@ -19,9 +19,17 @@ var pragmas = url.Values{"_pragma": {"busy_timeout(10000)", "journal_mode(WAL)",
 // incrementalVacuum 是 PRAGMA auto_vacuum 表示增量收缩的值
 const incrementalVacuum = 2
 
+// uriEscaper 转义 SQLite URI 文件路径中会改变 URI 语义的字符
+var uriEscaper = strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
+
+// fileURI 返回把 path 中 %、?、# 转义后的 SQLite URI
+func fileURI(path string) string {
+	return "file:" + uriEscaper.Replace(filepath.ToSlash(path)) + "?" + pragmas.Encode()
+}
+
 // Open 打开或创建数据库，新库与非增量收缩的已有库先整理为增量收缩，再执行 schema 并删除 schema 没有定义的对象，最后交还空闲页
 func Open(path string, schema string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?"+pragmas.Encode())
+	db, err := sql.Open("sqlite", fileURI(path))
 	if err != nil {
 		return nil, err
 	}

@@ -6,16 +6,16 @@ import { createRoot } from 'react-dom/client'
 import { RouterProvider } from 'react-router'
 
 import { DesktopContextMenu } from '@/app/DesktopContextMenu'
-import { logsKey } from '@/app/events'
+import { logsKey, runningKey } from '@/app/events'
 import { router } from '@/app/router'
 import { syncQueries } from '@/app/sync'
 import { Toaster } from '@/components/ui/toast'
 import { TooltipProvider } from '@/components/ui/tooltip'
-import { loginFailuresKey } from '@/features/accounts/queries'
-import { sessionKey } from '@/features/service/queries'
+import { loginCompletedKey, loginFailuresKey } from '@/features/accounts/queries'
+import { sessionKey, sessionQueryOptions, statusQueryOptions } from '@/features/service/queries'
 import { ApiError } from '@/lib/api'
 import { isDesktop } from '@/lib/desktop'
-import { I18nProvider, loadInitialLocale, useMessages } from '@/lib/i18n'
+import { I18nProvider, useMessages } from '@/lib/i18n'
 import { applyTheme, initialTheme, watchSystemTheme } from '@/lib/theme'
 
 applyTheme(initialTheme())
@@ -38,19 +38,26 @@ const queryClient: QueryClient = new QueryClient({
   },
 })
 queryClient.setQueryDefaults(logsKey, { structuralSharing: false, gcTime: Infinity })
+queryClient.setQueryDefaults(runningKey, { gcTime: Infinity })
 queryClient.setQueryDefaults(['login'], { gcTime: Infinity })
 queryClient.setQueryDefaults(loginFailuresKey, { gcTime: Infinity })
+queryClient.setQueryDefaults(loginCompletedKey, { gcTime: Infinity })
 
 syncQueries(queryClient)
 
 // AppToaster 以当前语言渲染提示
 function AppToaster() {
-  return <Toaster closeLabel={useMessages('app').dismiss} />
+  const app = useMessages('app')
+  return (
+    <Toaster closeLabel={app.dismiss} detailsLabel={app.details} collapseLabel={app.collapse} />
+  )
 }
+
+void queryClient.query(sessionQueryOptions).catch(() => undefined)
+void queryClient.query(statusQueryOptions).catch(() => undefined)
 
 const root = document.getElementById('root')
 if (root) {
-  await loadInitialLocale()
   createRoot(root).render(
     <StrictMode>
       <QueryClientProvider client={queryClient}>
