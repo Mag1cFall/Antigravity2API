@@ -271,24 +271,55 @@ func (s *server) refresh(ctx context.Context) {
 	slog.Info(fmt.Sprintf("账户池刷新完成 | 耗时=%s", time.Since(started).Round(time.Millisecond)), "source", "service")
 }
 
-// quotaWorker 按实时配置的 QUOTA_REFRESH_INTERVAL 定时读取全部账户的额度，再重新初始化异常账户与唤醒周额度：每分钟检查一次，启动约 1 分钟后读取第一次，此后距上次读取的整分钟数达到间隔时再读取，间隔为 0 时不读取
+// quotaWorker 按实时配置的 QUOTA_REFRESH_INTERVAL 在周期内将全部账户的定时额度刷新均匀错峰，每次仅刷新最久未刷新的 1 个账户；每满一个周期执行一次异常账户重试与周额度唤醒，启动约 1 分钟后开始首次刷新，间隔为 0 时不读取
 func (s *server) quotaWorker() {
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	minutes := -1
+	timer := time.NewTimer(time.Minute)
+	defer timer.Stop()
+	scheduler := newQuotaScheduler()
 	for {
 		select {
-		case <-ticker.C:
+		case <-timer.C:
 		case <-s.ctx.Done():
 			return
 		}
-		minutes++
-		if interval := s.live.Load().QuotaRefreshInterval; interval > 0 && (minutes == 0 || time.Duration(minutes)*time.Minute >= interval) {
-			minutes = 0
-			s.readQuotas(s.ctx)
-			s.retryAccounts(s.ctx)
-			s.deps.Service.Warmup(s.ctx)
+		interval := s.live.Load().QuotaRefreshInterval
+		accounts := s.accountIDs()
+		now := time.Now()
+		id, wait := scheduler.next(now, interval, accounts)
+		if id != "" {
+			s.readAccountQuota(s.ctx, id)
+			scheduler.markRefreshed(id, time.Now())
+			if scheduler.shouldHousekeep(time.Now(), interval, accounts) {
+				s.retryAccounts(s.ctx)
+				s.deps.Service.Warmup(s.ctx)
+			}
+			_, wait = scheduler.next(time.Now(), s.live.Load().QuotaRefreshInterval, s.accountIDs())
 		}
+		if wait <= 0 {
+			wait = time.Second
+		}
+		timer.Reset(wait)
+	}
+}
+
+// accountIDs 返回当前全部账户的 ID 列表
+func (s *server) accountIDs() []string {
+	records := s.deps.Store.Accounts()
+	ids := make([]string, len(records))
+	for i, r := range records {
+		ids[i] = r.ID
+	}
+	return ids
+}
+
+// readAccountQuota 在进行中的账户池刷新结束后读取单个账户的额度，用于后台错峰定时刷新
+func (s *server) readAccountQuota(ctx context.Context, id string) {
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	started := time.Now()
+	if err := s.deps.Service.RefreshQuota(ctx, id); err != nil && ctx.Err() == nil {
+		slog.WarnContext(ctx, "读取额度摘要失败 | 错误="+err.Error(), "source", id)
+		slog.Info(fmt.Sprintf("额度刷新完成 | 失败=1 | 耗时=%s", time.Since(started).Round(time.Millisecond)), "source", "service")
 	}
 }
 
