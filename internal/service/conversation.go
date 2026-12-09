@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -194,6 +195,11 @@ func digest(previous string, data []byte) string {
 // begin 按前缀、回退与思考签名依次匹配或新建会话，更新摘要链与消息时间并落盘
 // 返回会话副本，新建时副本的 New 为真；匹配规则见 docs/protocol.md“labels 与会话标识”
 func (c *conversations) begin(id identity) (conversation, error) {
+	return c.beginWith(id, "", "")
+}
+
+// beginWith 同 begin，新建会话时若指定了 cascade 或 trajectory 则沿用，供语音模式绑定上游会话标识
+func (c *conversations) beginWith(id identity, cascade, trajectory string) (conversation, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
@@ -216,7 +222,7 @@ func (c *conversations) begin(id identity) (conversation, error) {
 	}
 	created := item == nil
 	if created {
-		item = &conversation{Cascade: uuid.NewString(), Trajectory: uuid.NewString()}
+		item = &conversation{Cascade: cmp.Or(cascade, uuid.NewString()), Trajectory: cmp.Or(trajectory, uuid.NewString())}
 		c.items[item.Cascade] = item
 	}
 	times := item.Times[:min(shared, len(item.Times))]

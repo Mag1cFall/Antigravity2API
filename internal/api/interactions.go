@@ -87,24 +87,29 @@ type interactionInput struct {
 	// Resolution 为图片与视频的媒体分辨率，Processing 为视频的片段与帧率
 	Resolution string          `json:"resolution"`
 	Processing json.RawMessage `json:"processing"`
+	// RemovedTools 与 AddedTools 为 system_input 步骤撤下与加入的工具
+	RemovedTools []responsesTool `json:"removed_tools"`
+	AddedTools   []responsesTool `json:"added_tools"`
 }
 
-// interactionRecord 为已保存交互的资源对象与请求输入步骤，stream 为后台交互的事件记录
+// interactionRecord 为已保存交互的资源对象与请求输入步骤，inherited 为已删除或淘汰的祖先交互并入的输入步骤，stream 为后台交互的事件记录
 type interactionRecord struct {
-	object json.RawMessage
-	input  []json.RawMessage
-	stream *streamLog
+	object    json.RawMessage
+	input     []json.RawMessage
+	inherited []json.RawMessage
+	stream    *streamLog
 }
 
 // savedInteraction 是 interactionRecord 写入续接状态库的形式
 type savedInteraction struct {
-	Object json.RawMessage   `json:"object"`
-	Input  []json.RawMessage `json:"input,omitempty"`
+	Object    json.RawMessage   `json:"object"`
+	Input     []json.RawMessage `json:"input,omitempty"`
+	Inherited []json.RawMessage `json:"inherited,omitempty"`
 }
 
 // MarshalJSON 把交互资源编码为 savedInteraction
 func (record *interactionRecord) MarshalJSON() ([]byte, error) {
-	return json.Marshal(savedInteraction{Object: record.object, Input: record.input})
+	return json.Marshal(savedInteraction{Object: record.object, Input: record.input, Inherited: record.inherited})
 }
 
 // UnmarshalJSON 从 savedInteraction 读回交互资源
@@ -113,7 +118,7 @@ func (record *interactionRecord) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &saved); err != nil {
 		return err
 	}
-	record.object, record.input = saved.Object, saved.Input
+	record.object, record.input, record.inherited = saved.Object, saved.Input, saved.Inherited
 	return nil
 }
 
@@ -124,6 +129,15 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
 	}
+	var previous responseHistory
+	if request.PreviousID != "" {
+		var ok bool
+		if previous, ok = s.interactions.Load(request.PreviousID); !ok {
+			writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "previous_interaction_id was not found")
+			return
+		}
+	}
+	request.Tools = interactionTools(request.Tools, append(slices.Clone(previous.Steps), interactionInputSteps(request.Input)...))
 	generate, err := request.toGenerateRequest(newID("int"))
 	if err == nil && request.Background && request.Store != nil && !*request.Store {
 		err = errors.New("store=false is incompatible with background=true")
@@ -140,13 +154,7 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	}
 	generate.Session = clientSession(r)
 	current := cloneResponseContents(generate.Contents)
-	var previous responseHistory
 	if request.PreviousID != "" {
-		var ok bool
-		if previous, ok = s.interactions.Load(request.PreviousID); !ok {
-			writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "previous_interaction_id was not found")
-			return
-		}
 		generate.Contents = append(cloneResponseContents(previous.Contents), generate.Contents...)
 	}
 	cache, ok := s.applyGeminiCache(w, request.CachedContent, &generate)
@@ -417,7 +425,7 @@ func interactionToolChoice(raw json.RawMessage) (antigravity.ToolConfig, error) 
 	return antigravity.ToolConfig{Mode: mode, AllowedFunctionNames: names}, nil
 }
 
-// interactionContents 按输入步骤顺序转换内容，合并相邻同角色的内容，思考签名接到其后的模型内容
+// interactionContents 按输入步骤顺序转换内容，合并相邻同角色的内容，思考签名接到其后的模型内容；system_input 的正文写成 system-reminder 放进下一个 user 消息，之后没有 user 消息时作为末尾的 user 消息
 func interactionContents(raw json.RawMessage) ([]antigravity.Content, error) {
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
@@ -431,11 +439,24 @@ func interactionContents(raw json.RawMessage) ([]antigravity.Content, error) {
 		return nil, fmt.Errorf("input: %w", err)
 	}
 	var contents []antigravity.Content
+	var reminders []antigravity.Part
 	pendingSignature := ""
 	for _, item := range items {
 		role := antigravity.RoleUser
 		var parts []antigravity.Part
 		switch item.Type {
+		case "system_input":
+			texts := make([]string, 0, len(item.Content))
+			for _, content := range item.Content {
+				if content.Type != "text" || content.Text == nil {
+					return nil, fmt.Errorf("system_input content must be text")
+				}
+				texts = append(texts, *content.Text)
+			}
+			if text := strings.Join(texts, "\n"); strings.TrimSpace(text) != "" {
+				reminders = append(reminders, systemReminder(text))
+			}
+			continue
 		case "user_input", "model_output":
 			if item.Type == "model_output" {
 				role = antigravity.RoleAssistant
@@ -484,6 +505,9 @@ func interactionContents(raw json.RawMessage) ([]antigravity.Content, error) {
 		if len(parts) == 0 {
 			continue
 		}
+		if role == antigravity.RoleUser && len(reminders) > 0 {
+			parts, reminders = append(reminders, parts...), nil
+		}
 		if pendingSignature != "" {
 			if role == antigravity.RoleAssistant {
 				parts[0].ThoughtSignature = pendingSignature
@@ -501,7 +525,31 @@ func interactionContents(raw json.RawMessage) ([]antigravity.Content, error) {
 	if pendingSignature != "" && len(contents) > 0 && contents[len(contents)-1].Role == antigravity.RoleAssistant {
 		contents[len(contents)-1].Parts = append(contents[len(contents)-1].Parts, antigravity.Part{ThoughtSignature: pendingSignature})
 	}
-	return contents, nil
+	return appendTrailingReminders(contents, reminders), nil
+}
+
+// interactionTools 返回按步骤中 system_input 的 removed_tools 与 added_tools 依次增删后的工具，同一步骤先撤下再加入
+func interactionTools(tools []responsesTool, steps []json.RawMessage) []responsesTool {
+	tools = slices.Clone(tools)
+	for _, raw := range steps {
+		var step interactionInput
+		if json.Unmarshal(raw, &step) != nil || step.Type != "system_input" {
+			continue
+		}
+		for _, removed := range append(slices.Clone(step.RemovedTools), step.AddedTools...) {
+			tools = slices.DeleteFunc(tools, func(tool responsesTool) bool { return sameInteractionTool(tool, removed) })
+		}
+		tools = append(tools, step.AddedTools...)
+	}
+	return tools
+}
+
+// sameInteractionTool 判断两个工具是否为同一工具：函数工具按函数名，内置工具按类型
+func sameInteractionTool(a, b responsesTool) bool {
+	if a.Type == "function" || b.Type == "function" {
+		return a.Type == b.Type && a.Name == b.Name
+	}
+	return a.Type == b.Type
 }
 
 // interactionResultParts 转换函数结果中的媒体内容块
@@ -867,7 +915,7 @@ func (s *server) storeInteraction(request interactionRequest, previous responseH
 func (store *responseStateStore) Interaction(id string) (*interactionRecord, bool) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	state, exists := store.states[id]
+	state, exists := store.stateLocked(id)
 	return state.Interaction, exists && state.Interaction != nil
 }
 

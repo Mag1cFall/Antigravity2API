@@ -1,0 +1,10 @@
+{
+  "version": "2.38.0",
+  "electron": "44.9.1",
+  "chrome": "152.0.7977.167",
+  "changelists": {
+    "windows/amd64": "1035709027"
+  },
+  "has_viewport_snapshot": true,
+  "has_theme_active_state": false
+}

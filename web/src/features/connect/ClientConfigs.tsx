@@ -12,6 +12,7 @@ import { Segmented } from '@/components/ui/segmented'
 import { Select } from '@/components/ui/select'
 import { ErrorState, Loading } from '@/components/ui/states'
 import { maskKey, useApiKeys } from '@/features/connect/ApiKeys'
+import { useCallableModels } from '@/features/connect/callable'
 import {
   claudeCode,
   type Client,
@@ -22,9 +23,10 @@ import {
   type Shell,
 } from '@/features/connect/clients'
 import { serviceOrigin } from '@/features/connect/endpoints'
+import { LocalClientSync } from '@/features/connect/LocalClientSync'
 import { markProgress } from '@/features/connect/progress'
 import { useModels } from '@/features/models/queries'
-import { kindOf, type Model } from '@/features/models/types'
+import { type Model } from '@/features/models/types'
 import { fill, useMessages } from '@/lib/i18n'
 import { changeParams } from '@/lib/params'
 
@@ -32,7 +34,7 @@ import { changeParams } from '@/lib/params'
 const groups = [
   { id: 'agent', label: 'groupAgent' },
   { id: 'chat', label: 'groupChat' },
-  { id: 'test', label: 'groupTest' },
+  { id: 'gateway', label: 'groupGateway' },
 ] as const
 
 // ClientIcon 是客户端图标，单色图标跟随文字颜色
@@ -67,7 +69,7 @@ function Labeled({ id, label, children }: { id?: string; label: string; children
   )
 }
 
-// ClientConfigs 按客户端给出可直接复制的配置与导入链接，模型取自实时目录，key 取自已保存的 API key；读到 API key 与模型目录之前不生成配置，复制任一配置即完成引导的第三步
+// ClientConfigs 按客户端给出可直接复制的配置与导入链接，模型取自所选 API key 能调用的公开目录，key 取自已保存的 API key；读到 API key 与模型目录之前不生成配置，复制任一配置即完成引导的第三步
 export function ClientConfigs() {
   const m = useMessages('connect')
   const app = useMessages('app')
@@ -75,7 +77,6 @@ export function ClientConfigs() {
   const client = clients.find((item) => item.id === params.get('client')) ?? claudeCode
   const catalog = useModels()
   const { settings, keys, names } = useApiKeys()
-  const models = (catalog.data?.models ?? []).filter((model) => kindOf(model) === 'chat')
   const [choice, setChoice] = useState<{
     model?: string
     fable?: string
@@ -88,22 +89,30 @@ export function ClientConfigs() {
   const [shell, setShell] = useState<Shell>(
     navigator.userAgent.includes('Windows') ? 'windows' : 'unix',
   )
+  const key =
+    (choice.key && keys.includes(choice.key) ? choice.key : undefined) ??
+    keys[0] ??
+    'antigravity2api'
+  const hasRealKey = keys.length > 0
+  const available = useCallableModels(hasRealKey ? key : undefined)
+  const models = available.models
+  const chosen = (id?: string) => (models.some((model) => model.id === id) ? id : undefined)
   const flashDefault = pick(models, (model) => model.id.includes('flash'))
   const modelID =
-    choice.model ??
+    chosen(choice.model) ??
     (client.tiers ? pick(models, (model) => /anthropic/i.test(model.provider ?? '')) : flashDefault)
-  const key = choice.key ?? keys[0] ?? 'antigravity2api'
   const protocol = protocols[client.id] ?? client.protocols[0]
   const input: ClientInput = {
     origin: serviceOrigin(),
     key,
+    displayKey: hasRealKey ? maskKey(key) : key,
     model: models.find((model) => model.id === modelID),
     modelID: modelID || m.modelPlaceholder,
     tiers: {
-      fable: (choice.fable ?? modelID) || m.modelPlaceholder,
-      opus: (choice.opus ?? modelID) || m.modelPlaceholder,
-      sonnet: (choice.sonnet ?? modelID) || m.modelPlaceholder,
-      haiku: (choice.haiku ?? flashDefault) || m.modelPlaceholder,
+      fable: (chosen(choice.fable) ?? modelID) || m.modelPlaceholder,
+      opus: (chosen(choice.opus) ?? modelID) || m.modelPlaceholder,
+      sonnet: (chosen(choice.sonnet) ?? modelID) || m.modelPlaceholder,
+      haiku: (chosen(choice.haiku) ?? flashDefault) || m.modelPlaceholder,
     },
     models,
     shell,
@@ -113,7 +122,7 @@ export function ClientConfigs() {
   const done = () => {
     markProgress({ client: true })
   }
-  if (settings.isPending || catalog.isPending) return <Loading label={app.loading} rows={3} />
+  if (settings.isPending || available.isPending) return <Loading label={app.loading} rows={3} />
   if (settings.isError) {
     return (
       <ErrorState
@@ -268,6 +277,7 @@ export function ClientConfigs() {
             )
           )}
           {keys.length === 0 && <p className="text-xs text-foreground-muted">{m.keyNone}</p>}
+          <LocalClientSync client={client} input={input} />
           {links.length > 0 && (
             <div className="flex flex-wrap items-center gap-3">
               {links.map((link) => (
@@ -303,6 +313,7 @@ export function ClientConfigs() {
                           key={title}
                           title={title}
                           code={block.code}
+                          copyValue={block.copy ?? block.code}
                           wrap={block.wrap ?? false}
                           copyLabel={m.copy + ' ' + title}
                           copiedLabel={m.copied}
@@ -331,7 +342,7 @@ export function ClientConfigs() {
                           </dd>
                           {!field.choice && (
                             <CopyButton
-                              value={field.value}
+                              value={field.copy ?? field.value}
                               label={m.copy + ' ' + field.label}
                               copiedLabel={m.copied}
                               onCopy={done}

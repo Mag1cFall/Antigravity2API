@@ -98,7 +98,7 @@ export function EndpointList() {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set())
   const [detail, setDetail] = useState<{ item: Endpoint; route: Route; from: HTMLElement }>()
   const [shown, setShown] = useState(false)
-  const { origin, apiKey, modelFor } = useExampleInputs()
+  const { origin, apiKey, displayKey, modelFor } = useExampleInputs()
   return (
     <>
       <ul className="flex flex-col overflow-hidden rounded-md border border-border">
@@ -153,7 +153,7 @@ export function EndpointList() {
               {expanded && (
                 <EndpointRoutes
                   item={item}
-                  apiKey={apiKey}
+                  apiKey={displayKey}
                   onOpen={(route, from) => {
                     setDetail({ item, route, from })
                     setShown(true)
@@ -181,6 +181,7 @@ export function EndpointList() {
               route={detail.route}
               protocol={m[detail.item.protocol]}
               auth={detail.item.auth(apiKey)}
+              displayAuth={detail.item.auth(displayKey)}
               model={modelFor(detail.route.model)}
               origin={origin}
             />

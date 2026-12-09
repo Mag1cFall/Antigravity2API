@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"io"
 	"log/slog"
 	"maps"
 	"math/rand/v2"
@@ -16,7 +17,7 @@ import (
 )
 
 const (
-	// clearcutPeriod 为 language_server 上报 clearcut 队列的间隔，从上一次上报结束开始计时
+	// clearcutPeriod 为 language_server 上报 clearcut 队列的最小间隔，从上一次上报结束开始计时
 	clearcutPeriod = 5 * time.Second
 	// clearcutOffset 为 clearcut 上报循环相对虚拟进程启动的最小偏移，另加 0–200 ms
 	clearcutOffset = 130 * time.Millisecond
@@ -24,6 +25,10 @@ const (
 	clearcutBatch = 200
 	// clearcutBacklog 为 clearcut 上报队列保留的事件数上限
 	clearcutBacklog = 5 * clearcutBatch
+	// clearcutGzipMinBytes 为 Clearcut 上报启用 gzip 压缩的字节下限，同官方 2.38/2.39 enable-clearcut-upload-gzip
+	clearcutGzipMinBytes = 1024
+	// clearcutAuthRetries 为 Clearcut 上报遇 401 时最多保留重试的次数，超出后丢弃该批
+	clearcutAuthRetries = 3
 	// sidebarRefresh 为界面加载后再次统计侧栏会话数的间隔
 	sidebarRefresh = time.Minute
 	// statusRefresh 为界面刷新账户设置的间隔，也是账户设置的有效期
@@ -44,26 +49,29 @@ type HubState struct {
 // hub 保存虚拟 Hub 的运行状态、clearcut 上报队列、会话进度与插件市场读取状态
 // 全部字段由所属 Client.mu 保护，本地状态见 docs/protocol.md“虚拟进程”
 type hub struct {
-	state     HubState
-	save      func(HubState) error
-	launched  time.Time
-	browser   string
-	cold      bool
-	flagged   time.Time
-	duration  int
-	booted    time.Time
-	profiled  time.Time
-	refreshed time.Time
-	loaded    bool
-	sessions  map[string]*sessionTrack
-	queue     [][]byte
-	reading   chan struct{}
-	catalog   chan struct{}
-	touched   time.Time
-	wake      chan struct{}
-	market    []marketplaceEvent
-	plugins   bool
-	remote    bool
+	state         HubState
+	save          func(HubState) error
+	launched      time.Time
+	browser       string
+	cold          bool
+	flagged       time.Time
+	duration      int
+	booted        time.Time
+	profiled      time.Time
+	refreshed     time.Time
+	refreshing    bool
+	loaded        bool
+	sessions      map[string]*sessionTrack
+	queue         [][]byte
+	reading       chan struct{}
+	catalog       chan struct{}
+	touched       time.Time
+	wake          chan struct{}
+	market        []marketplaceEvent
+	plugins       bool
+	remote        bool
+	remoteStopped map[string]bool
+	authRetries   int
 }
 
 // eventShape 控制 clearcut 事件扩展的公共参数、实验开关、界面字段与环境字段
@@ -84,6 +92,7 @@ func (c *Client) launch(started time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.hub.launched, c.hub.browser, c.hub.reading, c.hub.catalog, c.hub.plugins = started, uuid.NewString(), nil, make(chan struct{}), true
+	c.hub.remoteStopped = nil
 	c.hub.wake = make(chan struct{}, 1)
 }
 
@@ -125,34 +134,84 @@ func eventMillis(event []byte) uint64 {
 	return at
 }
 
-// flushClearcut 把队列前部最多 clearcutBatch 个事件合成一个 LogRequest 经 HTTP/2 上报
-// 连接失败或返回 408、429、5xx 时事件留在队列前部重发，其余状态码移出队列
-func (c *Client) flushClearcut(ctx context.Context) {
+// clearcutNextWait 解析 Clearcut LogResponse 字段 1（next_request_wait_millis），返回不少于 clearcutPeriod 的下一次上报间隔
+func clearcutNextWait(body []byte) time.Duration {
+	var wait time.Duration
+	_ = walkWire(body, func(field int, _ []byte, number uint64) error {
+		if field == 1 && number > 0 {
+			wait = time.Duration(number) * time.Millisecond
+		}
+		return nil
+	})
+	return max(clearcutPeriod, wait)
+}
+
+// flushClearcut 把队列前部最多 clearcutBatch 个事件合成一个 LogRequest 经 HTTP/2 上报；满 1024 字节时 gzip 压缩，读回 next_request_wait_millis，401 最多重试 3 次，连接失败或 408/429/5xx 留队重发
+func (c *Client) flushClearcut(ctx context.Context) time.Duration {
 	c.mu.Lock()
 	events := slices.Clone(c.hub.queue[:min(len(c.hub.queue), clearcutBatch)])
 	c.mu.Unlock()
 	if len(events) == 0 {
-		return
+		return clearcutPeriod
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointClearcut, bytes.NewReader(clearcutRequest(events, time.Now())))
+	body := clearcutRequest(events, time.Now())
+	compressed := false
+	if len(body) >= clearcutGzipMinBytes {
+		if gz, err := gzipBytes(body); err == nil {
+			body, compressed = gz, true
+		}
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointClearcut, bytes.NewReader(body))
 	if err != nil {
-		return
+		return clearcutPeriod
 	}
 	request.Header.Set("Content-Type", "application/octet-stream")
-	status, err := c.discard(c.auth, request)
-	if err != nil || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError {
-		return
+	if compressed {
+		request.Header.Set("Content-Encoding", "gzip")
+	}
+	started := time.Now()
+	request = c.traced(request)
+	response, err := c.auth.Do(request)
+	if err != nil {
+		c.logRequest(request, 0, started, err)
+		return clearcutPeriod
+	}
+	respBody, readErr := io.ReadAll(response.Body)
+	response.Body.Close()
+	c.logRequest(request, response.StatusCode, started, readErr)
+	status := response.StatusCode
+	if readErr != nil || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError {
+		return clearcutPeriod
+	}
+	if status == http.StatusUnauthorized {
+		c.mu.Lock()
+		c.hub.authRetries++
+		retry := c.hub.authRetries <= clearcutAuthRetries
+		if !retry {
+			c.hub.authRetries = 0
+		}
+		c.mu.Unlock()
+		if retry {
+			return clearcutPeriod
+		}
 	}
 	sent := make(map[*byte]bool, len(events))
 	for _, event := range events {
 		sent[&event[0]] = true
 	}
 	c.mu.Lock()
+	if status/100 == 2 {
+		c.hub.authRetries = 0
+	}
 	c.hub.queue = slices.DeleteFunc(c.hub.queue, func(event []byte) bool { return sent[&event[0]] })
 	c.mu.Unlock()
+	if status/100 == 2 {
+		return clearcutNextWait(respBody)
+	}
+	return clearcutPeriod
 }
 
-// Clearcut 在虚拟进程启动 5.13–5.33 s 后首次上报队列中的事件，此后每次上报结束 5 s 后再上报，ctx 结束时返回
+// Clearcut 在虚拟进程启动 5.13–5.33 s 后首次上报队列中的事件，此后按服务端 next_request_wait_millis（不低于 5 s）等待再上报，ctx 结束时返回
 func (m *Companion) Clearcut(ctx context.Context) {
 	wait := time.Until(m.started.Add(clearcutOffset + rand.N(200*time.Millisecond) + clearcutPeriod))
 	for {
@@ -161,8 +220,7 @@ func (m *Companion) Clearcut(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		}
-		m.client.flushClearcut(ctx)
-		wait = clearcutPeriod
+		wait = m.client.flushClearcut(ctx)
 	}
 }
 
@@ -173,7 +231,7 @@ func between(low, high int) int {
 
 // hubParams 返回 Hub 事件的公共参数，blank 为真时全部留空
 func hubParams(device Device, blank bool, params map[string]any) map[string]any {
-	out := map[string]any{"machineId": "", "subclientType": "hub", "environmentType": "", "ideVersion": ClientVersion, "ideName": "antigravity", "os": device.OS}
+	out := map[string]any{"machineId": "", "subclientType": "hub", "environmentType": "", "ideVersion": ClientVersion(), "ideName": "antigravity", "os": device.OS}
 	if blank {
 		out = map[string]any{"machineId": "", "subclientType": "", "environmentType": "", "ideVersion": "", "ideName": "", "os": ""}
 	}
@@ -181,11 +239,15 @@ func hubParams(device Device, blank bool, params map[string]any) map[string]any 
 	return out
 }
 
-// hubEnvironment 返回界面事件载荷第 4 字段的客户端环境
-func hubEnvironment(device Device) []byte {
+// hubEnvironment 返回界面事件载荷第 4 字段的客户端环境，GCP 服务条款账户的 user_cohort 为 enterprise
+func hubEnvironment(device Device, enterprise bool) []byte {
 	env := appendBytes(nil, 1, []byte("electron"))
-	env = appendBytes(env, 3, []byte("desktop"))
-	env = appendBytes(env, 4, []byte("external"))
+	env = appendBytes(env, 3, []byte(device.ViewportCohort()))
+	cohort := "external"
+	if enterprise {
+		cohort = "enterprise"
+	}
+	env = appendBytes(env, 4, []byte(cohort))
 	env = appendBytes(env, 5, []byte(strings.ToLower(device.OS)))
 	return appendBytes(env, 7, []byte("unknown"))
 }
@@ -212,10 +274,10 @@ func (c *Client) hubEventAt(at time.Time, name string, shape eventShape, params 
 	return at
 }
 
-// installation 给参数加上 Hub 安装标识
+// installation 给参数加上 Hub 安装标识；未安装独立 IDE 时 antigravity_ide_installation_id 为空
 func (c *Client) installation(params map[string]any) map[string]any {
 	params["installation_id"] = c.device.InstallationID
-	params["antigravity_ide_installation_id"] = c.device.InstallationID
+	params["antigravity_ide_installation_id"] = ""
 	return params
 }
 
@@ -248,15 +310,21 @@ func (c *Client) hubStartup() time.Time {
 		maps.Copy(params, extra)
 		return params
 	}
-	loaded := between(34, 111)
+	startup := c.device.SampleStartup()
+	baseline := c.device.EffectiveProfile().BootBaseline
+	if baseline <= 0 {
+		baseline = 1.0
+	}
+	loaded := startup.StoreLoadMs
 	offsets := []int{loaded, loaded + between(0, 2)}
 	offsets = append(offsets, offsets[1]+between(0, 2))
 	stores := []map[string]any{{"file_type": "app_state"}, {"file_type": "user_config", "auto_execution_policy": autoExecution[c.device.OS != "windows"].setting}, {}}
-	reconcile := map[string]any{"duration_ms": between(5, 317), "outcome": "success", "rows": conversations, "trigger": "startup", "pruned": 0}
+	reconcileMs := max(3, int(float64(18+conversations*3)*baseline*(0.85+rand.Float64()*0.30)+0.5))
+	reconcile := map[string]any{"duration_ms": reconcileMs, "outcome": "success", "rows": conversations, "trigger": "startup", "pruned": 0}
 	if conversations == 0 {
 		reconcile = map[string]any{"duration_ms": 0, "outcome": "empty", "rows": 0, "trigger": "empty_on_open", "pruned": 0}
 	}
-	reconciled, pending := loaded+between(0, 313), true
+	reconciled, pending := loaded+min(reconcileMs, between(0, max(1, reconcileMs))), true
 	for index, store := range stores {
 		c.hubEventAt(at, "hub_store_load_succeeded", eventShape{blank: true}, c.installation(with(moment(offsets[index]), store)))
 		if pending && (index == len(stores)-1 || reconciled < offsets[index+1]) {
@@ -264,24 +332,17 @@ func (c *Client) hubStartup() time.Time {
 			pending = false
 		}
 	}
-	regions := map[string]int{
-		"SetUpHttpServeMux": between(66, 326), "SetUpSummariesStore": between(13, 60), "SetUpStateStore": between(5, 32), "SetUpClients": between(3, 25), "SetUpCascadeManager": between(1, 64),
-		"StartSidecarManager": between(0, 241), "SetUpMcpManager": between(0, 14), "PopulateBuiltins": between(0, 21), "SetUpProjectsStore": between(0, 7), "SetUpTrajectorySaver": between(0, 2),
-		"WatchPluginEnablementForDataDirs": between(0, 7), "WatchPluginEnablementForMcp": between(0, 10),
-	}
-	duration := between(18, 35)
+	duration := startup.DurationMs
 	params := map[string]any{}
-	for region, spent := range regions {
+	for region, spent := range startup.Regions {
 		params["region"+region+"Ms"] = spent
-		duration += spent
 	}
 	for _, region := range startupRegions {
 		params["region"+region+"Ms"] = 0
 	}
 	params["durationMs"] = duration
 	c.hubEventAt(at, "LS_BINARY_STARTUP", eventShape{}, with(moment(duration), params))
-	c.hubEventAt(at, "summaries_store_subscribe_called", eventShape{}, moment(between(1127, 2769)))
-	c.hubEventAt(at, "summaries_store_lock_slow_acquisition", eventShape{}, with(moment(loaded+between(3992, 4996)), map[string]any{"operation": "flushBatch"}))
+	c.hubEventAt(at, "summaries_store_subscribe_called", eventShape{}, moment(startup.SubscribeMs))
 	c.mu.Lock()
 	c.hub.duration, c.hub.booted = duration, at
 	c.mu.Unlock()
@@ -314,7 +375,7 @@ func (c *Client) hubMigrations() {
 			c.hubEvent("summary_store_json_vs_sqlite", eventShape{flags: true}, map[string]any{
 				"json_count": conversations, "store_count": conversations, "raw_summary_count": conversations, "raw_summary_bytes": conversations * between(285, 314),
 				"count_delta": 0, "missing_in_store": 0, "extra_in_store": 0, "field_mismatch_count": 0, "missing_settled": 0,
-				"db_size_bytes": 81920 + conversations*between(3400, 8300), "store_read_error": "false", "store_read_error_reason": "", "raw_summary_missing": 0, "raw_summary_drift": 0,
+				"db_size_bytes": c.device.SummaryDBBytes(conversations), "store_read_error": "false", "store_read_error_reason": "", "raw_summary_missing": 0, "raw_summary_drift": 0,
 			})
 		},
 		'w': func() {
@@ -329,9 +390,9 @@ func (c *Client) hubMigrations() {
 // migrationOrders 为冷启动迁移组后四个事件的先后：s 摘要订阅、r 摘要核对、j 摘要存储对照、w 搜索索引预热，按官方 2.30.0 的 11 次冷启动出现的次数各列一次
 var migrationOrders = []string{"swrj", "swrj", "swrj", "swrj", "swrj", "swrj", "swrj", "swrj", "srwj", "srwj", "srjw"}
 
-// searchIndex 返回会话搜索索引预热事件的参数，数据库页数随会话数增长，不少于 searchIndexPages
+// searchIndex 返回会话搜索索引预热事件的参数，数据库页数按 4096 字节页随会话数单调增长
 func (c *Client) searchIndex(conversations int) map[string]any {
-	return map[string]any{"convo_count": conversations, "duration_ms": 0, "extracted_count": 0, "db_size_bytes": 4096 * max(searchIndexPages, between(conversations+4, 2*conversations+8))}
+	return map[string]any{"convo_count": conversations, "duration_ms": 0, "extracted_count": 0, "db_size_bytes": c.device.SearchIndexDBBytes(conversations)}
 }
 
 // hubLogin 记录登录序列的迁移、摘要订阅、搜索索引预热、sidecar 启动与权限迁移事件（官方 2.34.0 的先后），迁移、摘要订阅与 sidecar 启动的开关字段留空，搜索索引与权限迁移带实验开关
@@ -351,8 +412,20 @@ func (c *Client) hubLogin() {
 	})
 }
 
-// hubOnboarded 记录登录引导结束后界面渲染的会话列表加载完成、分组方式、分组会话数与输入区渲染事件（iframeLocalTtirMs 与官方 2.34.0 登录现场的 boot* 耗时）
+// hubViewportAndTheme 按当前版本档案记录 2.38+ 视口快照与 2.39+ 主题状态事件，取值来自账户机器档案
+func (c *Client) hubViewportAndTheme() {
+	ver := ActiveVersion()
+	if ver.HasViewportSnapshot {
+		c.hubEvent("window_viewport_snapshot", eventShape{flags: true, ui: true, env: true}, c.device.ViewportSnapshotParams())
+	}
+	if ver.HasThemeActiveState {
+		c.hubEvent("theme_active_state", eventShape{flags: true, ui: true, env: true}, c.device.ThemeActiveParams())
+	}
+}
+
+// hubOnboarded 记录登录引导结束后界面渲染的视口、主题、会话列表加载完成、分组方式、分组会话数与输入区渲染事件
 func (c *Client) hubOnboarded() {
+	c.hubViewportAndTheme()
 	c.hubEvent("sidebar_conversation_list_loaded", eventShape{flags: true, ui: true}, map[string]any{"conversationCount": c.conversations(), "latencyMs": c.sinceLaunch()})
 	c.hubEvent("sidebar_group_by_state", eventShape{flags: true, ui: true, env: true}, map[string]any{"groupBy": "project", "mode": "agentManager", "project_4k_mode": "default"})
 	c.sidebarGrouped(c.conversations())
@@ -404,6 +477,7 @@ func (c *Client) hubInterface(ctx context.Context) {
 	}
 	count := func() {
 		counted = interfaceEvent("sidebar_conversations", false, map[string]any{"conversationCount": 0})
+		c.hubViewportAndTheme()
 		c.sessionEvent(time.Now(), 25, 26, sidecarPayload("sidecar_execution", "sidecar_id", "sidecar_path", "sidecar_file_path", "command"))
 	}
 	summaries := func(duration int) func() {
@@ -487,11 +561,11 @@ func (c *Client) hubInterface(ctx context.Context) {
 	if !wait(4, 12) {
 		return
 	}
-	go c.get(ctx, endpointAICode+"/v1alpha/"+remoteConversations, nil)
+	go c.fetchRemote(ctx, remoteConversations)
 	remoted := time.Now()
 	go func() {
 		if until(ctx, remoted.Add(time.Duration(between(80, 448))*time.Millisecond)) == nil {
-			c.get(ctx, endpointAICode+"/v1alpha/"+remoteProjects, nil)
+			c.fetchRemote(ctx, remoteProjects)
 		}
 	}()
 	go c.sidebarTicks(ctx, counted, grouped)
@@ -507,7 +581,7 @@ func (c *Client) hubInterface(ctx context.Context) {
 	c.sidebarGrouped(c.conversations())
 	for wait(2, 2) {
 		c.refreshSettings(ctx)
-		tick = tick.Add(statusRefresh + time.Duration(between(10, 40))*time.Millisecond)
+		tick = time.Now().Add(statusRefresh + time.Duration(between(10, 40))*time.Millisecond)
 		if until(ctx, tick) != nil {
 			return
 		}
@@ -543,9 +617,6 @@ func (c *Client) sidebarTicks(ctx context.Context, counted, grouped time.Time) {
 		last = plain
 		conversations := c.conversations()
 		c.hubEvent("sidebar_conversations", eventShape{flags: true, ui: true}, map[string]any{"conversationCount": conversations})
-		if conversations > 0 {
-			c.hubEvent("orphaned_project_conversations", eventShape{flags: true, ui: true}, map[string]any{"orphanedConversationCount": 0, "projectlessConversationCount": 0})
-		}
 		if until(ctx, group) != nil {
 			return
 		}
@@ -567,39 +638,40 @@ func (c *Client) touchSidebar() {
 	}
 }
 
-// sidebarGrouped 记录按项目分组的侧栏会话数统计，有会话时随后记录无项目会话统计（官方 2.34.0 没有会话时不记录）
+// sidebarGrouped 记录按项目分组的侧栏会话数统计，项目数取自账户机器档案；无孤儿与无项目会话时不发 orphaned_project_conversations
 func (c *Client) sidebarGrouped(conversations int) {
+	loadedProjects, knownProjects := c.device.ProjectCounts()
 	c.hubEvent("sidebar_conversations", eventShape{flags: true, ui: true, env: true}, map[string]any{
-		"conversationCount": conversations, "orphanedConversationCount": 0, "projectlessConversationCount": 0, "pinnedConversationCount": 0, "loadedProjectCount": 1, "knownProjectCount": 1, "mode": "agentManager", "project_4k_mode": "default",
-	})
-	if conversations == 0 {
-		return
-	}
-	c.hubEvent("orphaned_project_conversations", eventShape{flags: true, ui: true, env: true}, map[string]any{
-		"orphanedConversationCount": 0, "projectlessConversationCount": 0, "loadedProjectCount": 1, "knownProjectCount": 1, "mode": "agentManager", "project_4k_mode": "default",
+		"conversationCount": conversations, "orphanedConversationCount": 0, "projectlessConversationCount": 0, "pinnedConversationCount": 0, "loadedProjectCount": loadedProjects, "knownProjectCount": knownProjects, "mode": "agentManager", "project_4k_mode": "default",
 	})
 }
 
-// refreshSettings 在上一次 fetchUserInfo 结束已满 statusRefresh 时重新读取账户设置
+// refreshSettings 在上一次 fetchUserInfo 结束已满 statusRefresh 且无进行中的读取时重新读取账户设置
 func (c *Client) refreshSettings(ctx context.Context) {
 	c.mu.Lock()
-	stale := time.Since(c.hub.refreshed) >= statusRefresh
-	c.mu.Unlock()
-	if stale {
-		c.FetchUserInfo(ctx)
+	if c.hub.refreshing || time.Since(c.hub.refreshed) < statusRefresh {
+		c.mu.Unlock()
+		return
 	}
+	c.hub.refreshing = true
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.hub.refreshing = false
+		c.mu.Unlock()
+	}()
+	c.FetchUserInfo(ctx)
 }
 
-// refreshProfile 在冷启动的 userinfo 发出 profileRefresh 又 1.38–1.60 s 后重新读取 userinfo，同时按 refreshSettings 读取账户设置，userinfo 结束 190–587 ms 后读头像
+// refreshProfile 在冷启动的 userinfo 发出 profileRefresh 又 1.38–1.60 s 后起每 profileRefresh 重新读取 userinfo，同时按 refreshSettings 读取账户设置，userinfo 结束 190–587 ms 后读头像
 func (c *Client) refreshProfile(ctx context.Context) {
 	c.mu.Lock()
 	profiled := c.hub.profiled
 	c.mu.Unlock()
-	if until(ctx, profiled.Add(profileRefresh+time.Duration(between(1382, 1597))*time.Millisecond)) != nil {
-		return
-	}
-	go c.refreshSettings(ctx)
-	if profile, err := c.Userinfo(ctx); err == nil && pause(ctx, 190, 587) == nil {
-		c.avatar(ctx, profile.Picture)
+	for next := profiled.Add(profileRefresh + time.Duration(between(1382, 1597))*time.Millisecond); until(ctx, next) == nil; next = next.Add(profileRefresh) {
+		go c.refreshSettings(ctx)
+		if profile, err := c.Userinfo(ctx); err == nil && pause(ctx, 190, 587) == nil {
+			c.avatar(ctx, profile.Picture)
+		}
 	}
 }

@@ -11,22 +11,22 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/Mag1cFall/Antigravity2API/internal/config"
 	"github.com/Mag1cFall/Antigravity2API/internal/desktop"
 )
 
-// run 先切换到数据目录；有子命令时附加父进程控制台后执行它，否则运行桌面应用
+// run 先切换到数据目录；首个参数是子命令时附加父进程控制台后执行它，否则按启动参数运行桌面应用，不打开控制台
 func run(ctx context.Context, args []string) error {
 	if err := enterDataDir(); err != nil {
 		alert(err)
 		return err
 	}
-	if len(args) != 0 && args[0] != "-"+desktop.HiddenFlag && args[0] != "--"+desktop.HiddenFlag {
+	if len(args) != 0 && !strings.HasPrefix(args[0], "-") {
 		attachConsole()
-		if done, err := dispatch(ctx, args); done {
-			return err
-		}
+		_, err := dispatch(ctx, args)
+		return err
 	}
 	flags := flag.NewFlagSet(title, flag.ContinueOnError)
 	var overrides config.Overrides
@@ -43,17 +43,18 @@ func run(ctx context.Context, args []string) error {
 	}
 	cache, _ := os.UserCacheDir()
 	return desktop.Run(desktop.Options{
-		Title:   title,
-		DataDir: filepath.Join(cache, title, "WebView2"),
-		Hidden:  *hidden,
-		Serve: func(ctx context.Context, ready func(string)) error {
+		Title:    title,
+		DataDir:  filepath.Join(cache, title, "WebView2"),
+		Hidden:   *hidden,
+		HideDock: cfg.HideDockIcon,
+		Serve: func(ctx context.Context, ready func(string), accounts func([]byte)) error {
 			return serve(ctx, "desktop", cfg, overrides, func(address string) { ready(loopback(address)) }, func() {
 				go func() {
 					if err := desktop.Restart(); err != nil {
 						slog.Error("在线更新重启失败 | 错误="+err.Error(), "source", "service")
 					}
 				}()
-			})
+			}, accounts)
 		},
 	})
 }

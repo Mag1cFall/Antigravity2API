@@ -44,12 +44,16 @@ func loadWarmups(path string) map[string]map[string]time.Time {
 	return warmups
 }
 
-// Warmup 在 WEEKLY_QUOTA_WARMUP 开启时为周额度窗口尚未开始计时的就绪账户各发一次最小生成请求，使该窗口开始计时；同一账户同一额度桶 6 天内只唤醒一次，成功的唤醒记入 RUNTIME_DIR/warmups.json 并重新读取该账户的额度
+// Warmup 在 WEEKLY_QUOTA_WARMUP 开启时为周额度窗口尚未开始计时的一个就绪账户发最小生成请求，使该窗口开始计时；每次调用只唤醒一个账户，其余账户留给之后的调用；同一账户同一额度桶 6 天内只唤醒一次，成功的唤醒记入 RUNTIME_DIR/warmups.json 并重新读取该账户的额度
 func (s *Service) Warmup(ctx context.Context) {
 	if !s.live.Load().WeeklyQuotaWarmup {
 		return
 	}
-	for _, target := range s.warmups() {
+	targets := s.warmups()
+	for _, target := range targets {
+		if target.id != targets[0].id {
+			continue
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -192,6 +196,7 @@ func (s *Service) ping(ctx context.Context, target warmup) error {
 	events, err := s.Generate(ctx, antigravity.GenerateRequest{
 		Model:     target.model,
 		AccountID: target.id,
+		Internal:  true,
 		Contents:  []antigravity.Content{{Role: antigravity.RoleUser, Parts: []antigravity.Part{{Text: "Hi"}}}},
 	})
 	if err != nil {

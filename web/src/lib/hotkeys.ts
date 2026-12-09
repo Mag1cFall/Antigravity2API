@@ -1,5 +1,7 @@
 import { type RefObject, useEffect } from 'react'
 
+import { topModalElement } from '@/components/ui/dialog'
+
 // isTyping 判断焦点是否在可输入的元素上
 function isTyping(target: EventTarget | null) {
   return (
@@ -8,7 +10,7 @@ function isTyping(target: EventTarget | null) {
   )
 }
 
-// useFocusShortcut 在未输入时按 / 聚焦指定输入框
+// useFocusShortcut 在未输入且没有前景弹窗遮挡时按 / 聚焦指定输入框；有叠放弹层时只在最顶层弹层内生效
 export function useFocusShortcut(ref: RefObject<HTMLInputElement | null>) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -20,8 +22,13 @@ export function useFocusShortcut(ref: RefObject<HTMLInputElement | null>) {
         isTyping(event.target)
       )
         return
+      const input = ref.current
+      if (!input) return
+      const dialogs = document.querySelectorAll('[role="dialog"][data-state="open"]')
+      const topDialog = topModalElement() ?? dialogs[dialogs.length - 1]
+      if (topDialog && !topDialog.contains(input)) return
       event.preventDefault()
-      ref.current?.focus()
+      input.focus()
     }
     window.addEventListener('keydown', onKey)
     return () => {

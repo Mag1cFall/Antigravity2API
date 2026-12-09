@@ -50,18 +50,15 @@ export function Table({
   )
 }
 
+const thClass =
+  'h-control-sm bg-muted px-3 text-left text-xs font-medium whitespace-nowrap text-foreground-muted first:pl-(--edge) last:pr-(--edge)'
+
+const tdClass =
+  'border-t border-border px-3 py-3 align-middle first:pl-(--edge) last:pr-(--edge) max-sm:in-data-stack:min-w-0 max-sm:in-data-stack:border-0 max-sm:in-data-stack:p-0'
+
 // Th 是表头单元格
 export function Th({ className, ...props }: ComponentProps<'th'>) {
-  return (
-    <th
-      scope="col"
-      className={twMerge(
-        'h-control-sm bg-muted px-3 text-left text-xs font-medium whitespace-nowrap text-foreground-muted first:pl-(--edge) last:pr-(--edge)',
-        className,
-      )}
-      {...props}
-    />
-  )
+  return <th scope="col" className={className ? twMerge(thClass, className) : thClass} {...props} />
 }
 
 // Td 是数据单元格，label 是窄屏卡片中显示在内容上方的列名
@@ -72,13 +69,7 @@ export function Td({
   ...props
 }: ComponentProps<'td'> & { label?: string }) {
   return (
-    <td
-      className={twMerge(
-        'border-t border-border px-3 py-3 align-middle first:pl-(--edge) last:pr-(--edge) max-sm:in-data-stack:min-w-0 max-sm:in-data-stack:border-0 max-sm:in-data-stack:p-0',
-        className,
-      )}
-      {...props}
-    >
+    <td className={className ? twMerge(tdClass, className) : tdClass} {...props}>
       {label && (
         <span className="mb-1 hidden text-xs font-normal text-foreground-muted max-sm:in-data-stack:block">
           {label}

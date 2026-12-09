@@ -3,6 +3,7 @@ import {
   type PointerEvent,
   type RefObject,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react'
@@ -100,16 +101,23 @@ export function TrendChart({
   const [active, setActive] = useState<number>()
   const [drag, setDrag] = useState<{ start: number; end: number }>()
   const per = width ? Math.max(1, Math.ceil((data.buckets.length * barWidth) / width)) : 1
-  const bars = mergeBars(data, per)
-  const peak = niceCeil(Math.max(0, ...bars.map((bar) => bar.requests)))
+  const bars = useMemo(() => mergeBars(data, per), [data, per])
+  const peak = useMemo(() => niceCeil(Math.max(0, ...bars.map((bar) => bar.requests))), [bars])
   const daily = data.bucket_seconds * per >= 86_400
-  const timeFormat = dateFormat(
-    locale,
-    daily
-      ? { month: '2-digit', day: '2-digit', weekday: 'short' }
-      : { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false },
+  const timeFormat = useMemo(
+    () =>
+      dateFormat(
+        locale,
+        daily
+          ? { month: '2-digit', day: '2-digit', weekday: 'short' }
+          : { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false },
+      ),
+    [locale, daily],
   )
-  const clockFormat = dateFormat(locale, { hour: '2-digit', minute: '2-digit', hour12: false })
+  const clockFormat = useMemo(
+    () => dateFormat(locale, { hour: '2-digit', minute: '2-digit', hour12: false }),
+    [locale],
+  )
   const span = (bar: Bar) =>
     daily
       ? per === 1
@@ -153,11 +161,15 @@ export function TrendChart({
   }
   const shown = active === undefined ? undefined : bars[active]
   const endsNow = Math.abs(Date.parse(data.to) - Date.parse(data.generated_at)) < 120_000
-  const axisFormat = dateFormat(locale, {
-    month: '2-digit',
-    day: '2-digit',
-    ...(daily ? {} : { hour: '2-digit', minute: '2-digit', hour12: false }),
-  })
+  const axisFormat = useMemo(
+    () =>
+      dateFormat(locale, {
+        month: '2-digit',
+        day: '2-digit',
+        ...(daily ? {} : { hour: '2-digit', minute: '2-digit', hour12: false }),
+      }),
+    [locale, daily],
+  )
   const middle = (Date.parse(data.from) + Date.parse(data.to)) / 2
   const summary = (bar: Bar | undefined) =>
     bar &&
@@ -190,8 +202,11 @@ export function TrendChart({
           aria-valuetext={summary(bars[active ?? bars.length - 1] ?? bars[0])}
           onPointerMove={(event) => {
             const index = indexAt(event)
-            setActive(index)
-            if (drag) setDrag({ ...drag, end: index })
+            setActive((current) => (current === index ? current : index))
+            if (drag)
+              setDrag((current) =>
+                current && current.end !== index ? { ...current, end: index } : current,
+              )
           }}
           onPointerLeave={() => {
             if (!drag) setActive(undefined)

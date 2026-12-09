@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -96,7 +97,7 @@ func (s *server) hostedImage(ctx context.Context, tool responsesTool, session st
 		parts = append(parts, antigravity.Part{InlineData: &antigravity.Blob{MIME: "image/png", Data: mask}}, antigravity.Part{Text: imageEditMaskInstruction})
 	}
 	result, err := s.generateResult(ctx, antigravity.GenerateRequest{
-		ID: newID("ig"), Model: catalogModel(models, "image_generation"), Session: session,
+		ID: newID("ig"), Model: cmp.Or(catalogModel(models, "image_generation"), antigravity.DefaultImageModel), Session: session,
 		Contents: []antigravity.Content{{Role: antigravity.RoleUser, Parts: parts}},
 		Config:   antigravity.GenerationConfig{ResponseModalities: []string{"IMAGE"}, ImageConfig: config},
 	})

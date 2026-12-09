@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"io"
 	"io/fs"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"slices"
@@ -22,12 +23,15 @@ import (
 // preloginErrorOffset 为登录前第一个 clearcut 批次相对虚拟进程启动的最早时刻，官方新安装现场为 5.1–5.7 s
 const preloginErrorOffset = 5100 * time.Millisecond
 
-// preloginFiles 为各系统登录前 clearcut 批次的正文模板，文件名为 prelogin_<系统>_<序号>.bin.gz，序号为现场中的发出顺序
+// preloginGzipMinBytes 为登录前 Clearcut 批次启用 gzip 压缩的字节下限，同官方 enable-clearcut-upload-gzip
+const preloginGzipMinBytes = 1024
+
+// preloginFiles 为各版本的 Windows 登录前 clearcut 批次正文模板，文件名为 profiles/<版本>/prelogin_windows_<序号>.bin.gz
 //
-//go:embed prelogin_*.bin.gz
+//go:embed profiles/*/prelogin_windows_*.bin.gz
 var preloginFiles embed.FS
 
-// preloginTemplate 为一个系统的登录前 clearcut 模板：install 为模板中的 installation_id，batches 为按发出顺序排列的批次
+// preloginTemplate 为一个版本的登录前 clearcut 模板：install 为模板中的 installation_id，batches 为按发出顺序排列的批次
 type preloginTemplate struct {
 	install []byte
 	batches []preloginBatch
@@ -39,10 +43,25 @@ type preloginBatch struct {
 	sent uint64
 }
 
-// preloginTemplates 为 windows 与 linux 的登录前模板，macOS 设备不发登录前请求
-var preloginTemplates = map[string]preloginTemplate{
-	"windows": loadPreloginTemplate("windows"),
-	"linux":   loadPreloginTemplate("linux"),
+// preloginTemplates 按版本号缓存 Windows 登录前模板
+var preloginTemplates = loadAllPreloginTemplates()
+
+// loadAllPreloginTemplates 载入每个内嵌版本目录的 Windows 登录前模板，不依赖其他文件的包初始化顺序
+func loadAllPreloginTemplates() map[string]preloginTemplate {
+	out := make(map[string]preloginTemplate)
+	entries, err := fs.ReadDir(preloginFiles, "profiles")
+	if err != nil {
+		panic(err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if tpl := loadPreloginTemplate(entry.Name()); len(tpl.batches) > 0 {
+			out[entry.Name()] = tpl
+		}
+	}
+	return out
 }
 
 // gunzip 解压一段 gzip 字节
@@ -58,10 +77,23 @@ func gunzip(data []byte) []byte {
 	return out
 }
 
-// loadPreloginTemplate 解压一个系统的各批次，取出上报时刻与 installation_id：有日志源 327 的批次时取其事件中的，否则取第一个带 installation_id 参数的 Hub 事件中的
-func loadPreloginTemplate(system string) preloginTemplate {
+// gzipBytes 以 gzip 压缩一段字节
+func gzipBytes(data []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	if _, err := w.Write(data); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// loadPreloginTemplate 解压一个版本的各登录前批次，取出上报时刻与 installation_id
+func loadPreloginTemplate(version string) preloginTemplate {
 	var t preloginTemplate
-	names, _ := fs.Glob(preloginFiles, "prelogin_"+system+"_*.bin.gz")
+	names, _ := fs.Glob(preloginFiles, "profiles/"+version+"/prelogin_windows_*.bin.gz")
 	slices.Sort(names)
 	for _, name := range names {
 		gz, _ := preloginFiles.ReadFile(name)
@@ -86,14 +118,51 @@ func loadPreloginTemplate(system string) preloginTemplate {
 	return t
 }
 
-// paramInstall 从 Hub 事件的 installation_id 参数中取出 installation_id，没有该参数时为 nil
+// paramInstall 通过 protobuf 结构解析从 Hub 事件参数中取出 installation_id，找不到时返回 nil
 func paramInstall(event []byte) []byte {
-	key := []byte("installation_id$")
-	index := bytes.Index(event, key)
-	if index < 0 {
+	nodes, err := pbParse(event)
+	if err != nil {
 		return nil
 	}
-	return event[index+len(key) : index+len(key)+36]
+	for _, node := range nodes {
+		if node.num != 6 || node.wire != 2 {
+			continue
+		}
+		exts, err := pbParse(node.raw)
+		if err != nil {
+			continue
+		}
+		for _, ext := range exts {
+			if ext.num != 6 || ext.wire != 2 {
+				continue
+			}
+			metas, err := pbParse(ext.raw)
+			if err != nil {
+				continue
+			}
+			for _, meta := range metas {
+				if meta.num != 2 || meta.wire != 2 {
+					continue
+				}
+				fields, err := pbParse(meta.raw)
+				if err != nil {
+					continue
+				}
+				var key, val []byte
+				for _, f := range fields {
+					if f.num == 1 && f.wire == 2 {
+						key = f.raw
+					} else if f.num == 2 && f.wire == 2 {
+						val = f.raw
+					}
+				}
+				if string(key) == "installation_id" && isUUID(val) {
+					return val
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // preloginInstall 从日志源 327 的一条事件中取出 ErrorTraceMetadata 里的 installation_id
@@ -171,14 +240,15 @@ func shiftTime(v uint64, deltaMs int64) uint64 {
 	return v
 }
 
-// rewritePrelogin 以设备 installation_id、当前时刻与随机标识改写一个登录前批次：时刻整体平移、模板 installation_id 换设备 installation_id、界面会话标识换新、错误追踪标识换新
-func rewritePrelogin(template, templateInstall, deviceInstall []byte, deltaMs int64, browser []byte) []byte {
-	return pbWalk(template, func(n *pbNode) {
+// rewritePrelogin 以设备档案、当前时刻与随机标识改写一个登录前批次：时刻平移、替换 installation_id 与界面会话标识，并把采集机固定耗时、库大小、视口与主题替换为该设备的机器档案值
+func rewritePrelogin(template, templateInstall []byte, device Device, deltaMs int64, browser []byte) []byte {
+	deviceInstall := []byte(device.InstallationID)
+	body := pbWalk(template, func(n *pbNode) {
 		switch {
 		case n.wire == 0:
 			n.u = shiftTime(n.u, deltaMs)
 		case n.wire != 2 || len(n.raw) == 0:
-		case bytes.Equal(n.raw, templateInstall):
+		case len(templateInstall) > 0 && bytes.Equal(n.raw, templateInstall):
 			n.raw = deviceInstall
 		case digits(n.raw):
 			if v, err := strconv.ParseUint(string(n.raw), 10, 64); err == nil {
@@ -192,6 +262,168 @@ func rewritePrelogin(template, templateInstall, deviceInstall []byte, deltaMs in
 			n.raw = browser
 		}
 	})
+	return rewritePreloginEvents(body, device)
+}
+
+// rewritePreloginEvents 把日志源 2747 登录前批次中的机器相关事件参数替换为当前设备的采样值，去掉采集机固定值
+func rewritePreloginEvents(body []byte, device Device) []byte {
+	nodes, err := pbParse(body)
+	if err != nil {
+		return body
+	}
+	var source uint64
+	for _, n := range nodes {
+		if n.num == 2 && n.wire == 0 {
+			source = n.u
+		}
+	}
+	if source != clearcutSource {
+		return body
+	}
+	startup := device.SampleStartup()
+	profile := device.EffectiveProfile()
+	base := profile.BootBaseline
+	if base <= 0 {
+		base = 1.0
+	}
+	viewport := device.ViewportSnapshotParams()
+	theme := device.ThemeActiveParams()
+	dbBytes := device.SummaryDBBytes(0)
+
+	for i := range nodes {
+		if nodes[i].num != 3 || nodes[i].wire != 2 {
+			continue
+		}
+		nodes[i].raw = rewritePreloginEvent(nodes[i].raw, startup, base, dbBytes, viewport, theme)
+	}
+	return pbEncode(nodes)
+}
+
+// rewritePreloginEvent 按事件名改写单条 LogEvent 的参数值
+func rewritePreloginEvent(event []byte, startup StartupTimings, baseline float64, dbBytes int, viewport, theme map[string]any) []byte {
+	efields, err := pbParse(event)
+	if err != nil {
+		return event
+	}
+	changed := false
+	for i := range efields {
+		if efields[i].num != 6 || efields[i].wire != 2 {
+			continue
+		}
+		exts, err := pbParse(efields[i].raw)
+		if err != nil {
+			continue
+		}
+		for j := range exts {
+			if exts[j].num != 6 || exts[j].wire != 2 {
+				continue
+			}
+			metas, err := pbParse(exts[j].raw)
+			if err != nil {
+				continue
+			}
+			var eventName string
+			for _, m := range metas {
+				if m.num == 1 && m.wire == 2 {
+					eventName = string(m.raw)
+					break
+				}
+			}
+			var overrides map[string]any
+			switch eventName {
+			case "LS_BINARY_STARTUP":
+				overrides = make(map[string]any, len(startup.Regions)+1)
+				overrides["durationMs"] = startup.DurationMs
+				for region, ms := range startup.Regions {
+					overrides["region"+region+"Ms"] = ms
+				}
+			case "summary_store_json_vs_sqlite":
+				overrides = map[string]any{"db_size_bytes": dbBytes}
+			case "window_viewport_snapshot":
+				overrides = viewport
+			case "theme_active_state":
+				overrides = theme
+			case "trajectory_summary_load", "project_list_load", "auth_startup_result", "sidebar_load":
+				overrides = map[string]any{"durationMs": scaleDurationParam(metas, baseline)}
+			default:
+				continue
+			}
+			for k := range metas {
+				if metas[k].num != 2 || metas[k].wire != 2 {
+					continue
+				}
+				pfields, err := pbParse(metas[k].raw)
+				if err != nil {
+					continue
+				}
+				var key string
+				for _, f := range pfields {
+					if f.num == 1 && f.wire == 2 {
+						key = string(f.raw)
+						break
+					}
+				}
+				val, ok := overrides[key]
+				if !ok {
+					continue
+				}
+				metas[k].raw = encodePreloginParam(key, val)
+				changed = true
+			}
+			exts[j].raw = pbEncode(metas)
+		}
+		efields[i].raw = pbEncode(exts)
+	}
+	if !changed {
+		return event
+	}
+	return pbEncode(efields)
+}
+
+// scaleDurationParam 把界面启动事件模板中的 durationMs 按机器基线缩放并加 ±15% 抖动
+func scaleDurationParam(metas []pbNode, baseline float64) int {
+	orig := 60
+	for _, m := range metas {
+		if m.num != 2 || m.wire != 2 {
+			continue
+		}
+		pfields, err := pbParse(m.raw)
+		if err != nil {
+			continue
+		}
+		var key string
+		var num int
+		for _, f := range pfields {
+			if f.num == 1 && f.wire == 2 {
+				key = string(f.raw)
+			} else if f.num == 3 && f.wire == 0 {
+				num = int(f.u)
+			}
+		}
+		if key == "durationMs" && num > 0 {
+			orig = num
+			break
+		}
+	}
+	factor := 0.85 + rand.Float64()*0.30
+	v := int(math.Round(float64(orig) * baseline * factor))
+	if v < 5 {
+		return 5
+	}
+	return v
+}
+
+// encodePreloginParam 按 Clearcut 事件参数格式编码键值对：整数同时写字段 2（文本）与字段 3（varint），文本只写字段 2
+func encodePreloginParam(key string, value any) []byte {
+	out := appendBytes(nil, 1, []byte(key))
+	switch v := value.(type) {
+	case int:
+		out = appendBytes(out, 2, []byte(strconv.Itoa(v)))
+		out = appendVarint(out, 3, uint64(v))
+	case string:
+		out = appendBytes(out, 2, []byte(v))
+	}
+	return out
 }
 
 // isUUID 判断字节是否为 8-4-4-4-12 的 uuid 文本
@@ -217,17 +449,27 @@ func isUUID(b []byte) bool {
 type Prelogin struct {
 	client  *Client
 	browser []byte
+	version string
 }
 
 // NewPrelogin 以登录开始的设备档案创建登录前虚拟进程，日志中的账户记为 login
 func NewPrelogin(device Device, proxy Proxy) *Prelogin {
 	client := NewClient("login", staticToken{}, device, proxy)
-	return &Prelogin{client: client, browser: []byte(uuid.NewString())}
+	return &Prelogin{client: client, browser: []byte(uuid.NewString()), version: ClientVersion()}
 }
 
-// Run 在启动后 5.1–5.7 s 用设备 installation_id 发出该系统的第一个登录前批次（取官方 2.34.0 的新安装登录前现场），之后按模板中的上报时刻继续发出其余批次；ctx 结束时返回
+// activeTemplate 返回当前登录前虚拟进程所属版本的模板，缺省回退到默认版本
+func (p *Prelogin) activeTemplate() (preloginTemplate, bool) {
+	if t, ok := preloginTemplates[p.version]; ok {
+		return t, true
+	}
+	t, ok := preloginTemplates[DefaultClientVersion]
+	return t, ok
+}
+
+// Run 在启动后 5.1–5.7 s 用设备档案发出当前版本的第一个登录前批次，之后按模板中的上报时刻继续发出其余批次；ctx 结束时返回
 func (p *Prelogin) Run(ctx context.Context) {
-	template, ok := preloginTemplates[p.client.device.OS]
+	template, ok := p.activeTemplate()
 	if !ok {
 		<-ctx.Done()
 		return
@@ -244,20 +486,28 @@ func (p *Prelogin) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		}
-		p.send(ctx, batch.data, batch.sent)
+		p.send(ctx, template, batch.data, batch.sent)
 	}
 	<-ctx.Done()
 }
 
-// send 以本进程的界面会话标识改写一个登录前批次并不带 Bearer 发出，时刻平移到当前
-func (p *Prelogin) send(ctx context.Context, data []byte, sent uint64) {
-	template := preloginTemplates[p.client.device.OS]
-	body := rewritePrelogin(data, template.install, []byte(p.client.device.InstallationID), time.Now().UnixMilli()-int64(sent), p.browser)
+// send 以设备档案改写一个登录前批次并不带 Bearer 发出，满 1024 字节时 gzip 压缩，时刻平移到当前
+func (p *Prelogin) send(ctx context.Context, template preloginTemplate, data []byte, sent uint64) {
+	body := rewritePrelogin(data, template.install, p.client.device, time.Now().UnixMilli()-int64(sent), p.browser)
+	compressed := false
+	if len(body) >= preloginGzipMinBytes {
+		if gz, err := gzipBytes(body); err == nil {
+			body, compressed = gz, true
+		}
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointClearcut, bytes.NewReader(body))
 	if err != nil {
 		return
 	}
 	request.Header.Set("Content-Type", "application/octet-stream")
+	if compressed {
+		request.Header.Set("Content-Encoding", "gzip")
+	}
 	p.client.discard(p.client.h2, request)
 }
 

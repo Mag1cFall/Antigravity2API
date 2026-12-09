@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -21,6 +22,11 @@ const transcriptionURL = "https://aicode.googleapis.com/google.gca.aicode.v1alph
 
 // upstreamCall 以选定账户与其目录条目发出一次上游请求
 type upstreamCall func(deadline context.Context, current *account, model antigravity.CatalogModel) (<-chan antigravity.Event, *antigravity.Exchange, error)
+
+// transcribeAudio 经账户客户端转写音频，供单测替换为缩短节拍的替身
+var transcribeAudio = func(client *antigravity.Client, ctx context.Context, model string, pcm []byte, progress func()) (antigravity.Transcription, error) {
+	return client.Transcribe(ctx, model, pcm, progress)
+}
 
 // wantsImage 判断客户端是否要求输出图片
 func wantsImage(config antigravity.GenerationConfig) bool {
@@ -92,7 +98,11 @@ func (s *Service) transcribe(ctx context.Context, request antigravity.GenerateRe
 	}
 	return s.dispatch(ctx, request, model, session, id, "audio_transcription", 0, tier, func(deadline context.Context, current *account, catalog antigravity.CatalogModel) (<-chan antigravity.Event, *antigravity.Exchange, error) {
 		exchange := &antigravity.Exchange{URL: transcriptionURL}
-		result, err := current.client.Transcribe(deadline, "models/"+catalog.ID, pcm)
+		var touch func()
+		if w, ok := deadline.(*watchdog); ok {
+			touch = w.touch
+		}
+		result, err := transcribeAudio(current.client, deadline, "models/"+catalog.ID, pcm, touch)
 		exchange.Response = []byte(strings.Join(result.Messages, "\n"))
 		if err != nil {
 			return nil, exchange, err
@@ -109,16 +119,22 @@ func (s *Service) transcribe(ctx context.Context, request antigravity.GenerateRe
 	})
 }
 
+// acquireMedia 为用途模型向账户池申请槽位；目录未列出图像模型时账户池按默认图像模型自己的冷却在全部就绪账户中选号
+func (s *Service) acquireMedia(ctx context.Context, model antigravity.CatalogModel, session string, request antigravity.GenerateRequest, tried map[string]bool) (*balancer.Lease, error) {
+	return s.pool.Acquire(ctx, model.ID, session, skip(request, tried, s.store.Enabled), s.lowerTier(model))
+}
+
 // dispatch 按 Generate 的账户选择、401 重发、限速等待与换号规则执行 call，requestType 与 step 写入账本
 func (s *Service) dispatch(ctx context.Context, request antigravity.GenerateRequest, model antigravity.CatalogModel, session conversation, id identity, requestType string, step int, tier prompt.Tier, call upstreamCall) (<-chan antigravity.Event, error) {
 	trace := requestdb.TraceFrom(ctx)
 	deadline := watch(ctx, s.live.Load().RequestTimeout)
 	tried := make(map[string]bool)
 	waited := make(map[string]bool)
+	budget := newSwitchBudget(s.live.Load())
 	reconnect, reconnected := "", false
 	var last error
 	for attempts := 1; ; attempts++ {
-		lease, err := s.pool.Acquire(deadline, model.ID, session.Cascade, skip(request, tried, s.store.Enabled), s.lowerTier(model))
+		lease, err := s.acquireMedia(deadline, model, session.Cascade, request, tried)
 		if err != nil && reconnect != "" && !reconnected && deadline.Err() == nil {
 			reconnected = true
 			delete(tried, reconnect)
@@ -133,6 +149,15 @@ func (s *Service) dispatch(ctx context.Context, request antigravity.GenerateRequ
 			}
 			return nil, deadline.failure(err)
 		}
+		if wait := budget.due(lease.ID); wait > 0 {
+			lease.Release()
+			if err := sleep(deadline, wait); err != nil {
+				deadline.stop()
+				return nil, deadline.failure(cmp.Or(last, err))
+			}
+			attempts--
+			continue
+		}
 		tried[lease.ID] = true
 		current := s.account(lease.ID)
 		if current == nil {
@@ -142,6 +167,7 @@ func (s *Service) dispatch(ctx context.Context, request antigravity.GenerateRequ
 		trace.SetAccount(lease.ID)
 		trace.SetUpstream(lease.Model.ID, lease.Model.QuotaGroup(), requestType)
 		trace.SetConversation(session.Cascade, step)
+		s.touchUsed(lease.ID)
 		started := time.Now()
 		upstream, exchange, err := call(deadline, current, lease.Model)
 		if status(err) == http.StatusUnauthorized {
@@ -169,10 +195,11 @@ func (s *Service) dispatch(ctx context.Context, request antigravity.GenerateRequ
 		if switched && connectionFailure(err) {
 			reconnect = lease.ID
 		}
-		if !switched || attempts >= accountLimit(err) || deadline.Err() != nil {
+		if !switched || attempts >= accountLimit(err) || deadline.Err() != nil || budget.spend(err) {
 			deadline.stop()
 			return nil, deadline.failure(err)
 		}
 		last = err
+		budget.failed(lease.ID)
 	}
 }

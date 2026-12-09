@@ -2,6 +2,7 @@ package sqlitedb
 
 import (
 	"database/sql"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -57,5 +58,40 @@ CREATE INDEX IF NOT EXISTS items_name ON items(name);`
 	}
 	if err := db.QueryRow(`PRAGMA page_count`).Scan(&pages); err != nil || pages > 16 {
 		t.Fatalf("page_count = %d err=%v", pages, err)
+	}
+}
+
+// TestOpenSpecialPathCharacters 验证数据目录含 # 与 % 等特殊字符时数据库正常打开并写到字面路径，fileURI 同步转义 ?、#、%
+func TestOpenSpecialPathCharacters(t *testing.T) {
+	if got := fileURI("/tmp/a#b/c?d/e%20/test.db"); !strings.HasPrefix(got, "file:/tmp/a%23b/c%3Fd/e%2520/test.db?") {
+		t.Fatalf("fileURI = %q", got)
+	}
+	dir := filepath.Join(t.TempDir(), "dir#1", "sub%20name")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "requests#1%25.db")
+	db, err := Open(path, `CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY);`)
+	if err != nil {
+		t.Fatalf("打开含特殊字符路径的数据库失败: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO items VALUES ('ok')`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("数据库未创建在字面路径 %q: %v", path, err)
+	}
+	reopened, err := Open(path, `CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var id string
+	if err := reopened.QueryRow(`SELECT id FROM items`).Scan(&id); err != nil || id != "ok" {
+		t.Fatalf("重开读出 id=%q err=%v", id, err)
 	}
 }

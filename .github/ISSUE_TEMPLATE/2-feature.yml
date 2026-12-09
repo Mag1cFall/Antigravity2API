@@ -1,0 +1,15 @@
+name: 功能建议 / Feature request
+description: 想要什么功能 / Something you'd like to have
+body:
+  - type: textarea
+    id: request
+    attributes:
+      label: 想要什么，用来做什么 / What you want and what for
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / Version
+      description: 管理端设置页“关于”中的版本号 / Shown under Settings → About in the admin UI
+      placeholder: v0.2.0

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -66,6 +67,7 @@ func (s *server) admin() http.Handler {
 	mux.HandleFunc("GET /api/warmup", s.listWarmupModels)
 	mux.HandleFunc("POST /api/warmup", s.postWarmup)
 	mux.HandleFunc("GET /api/models", s.listModels)
+	localClients{home: os.UserHomeDir}.register(mux)
 	mux.HandleFunc("GET /api/quota/snapshots", s.listQuotaSnapshots)
 	mux.HandleFunc("GET /api/usage", s.getUsage)
 	mux.HandleFunc("GET /api/usage/records", s.listRecords)
@@ -103,7 +105,7 @@ func (s *server) getStatus(w http.ResponseWriter, _ *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"host": s.deps.Host, "version": Version(), "listen": s.listen, "reserved_listen": s.reserved, "started_at": s.started,
-		"client_version": antigravity.ClientVersion, "latest_version": latest,
+		"client_version": antigravity.ClientVersion(), "latest_version": latest,
 	})
 }
 
@@ -151,7 +153,7 @@ func (s *server) updateAccount(w http.ResponseWriter, r *http.Request) {
 			account.Proxy = *input.Proxy
 		}
 		if input.Enabled != nil {
-			account.Enabled = *input.Enabled
+			account.Enabled, account.DisabledReason = *input.Enabled, ""
 		}
 		if input.Priority != nil {
 			account.Priority = *input.Priority
@@ -241,11 +243,13 @@ func (s *server) refreshQuota(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "account_not_found", "账户不存在: "+id)
 		return
 	}
+	started := time.Now()
 	if err := s.deps.Service.RefreshQuota(context.WithoutCancel(r.Context()), id); err != nil {
-		slog.WarnContext(r.Context(), "读取额度摘要失败 | 错误="+err.Error(), "source", id)
+		slog.WarnContext(r.Context(), "读取额度摘要失败", "source", id, "耗时", time.Since(started).Round(time.Millisecond), "错误", err.Error())
 		writeError(w, http.StatusBadGateway, "quota_refresh_failed", err.Error())
 		return
 	}
+	slog.InfoContext(r.Context(), "额度刷新完成", "source", id, "耗时", time.Since(started).Round(time.Millisecond))
 	item, _ := s.findAccount(id)
 	writeJSON(w, http.StatusOK, item)
 }
@@ -323,11 +327,20 @@ func (s *server) refreshAccounts(w http.ResponseWriter, r *http.Request) {
 type adminModel struct {
 	antigravity.Model
 	Accounts int `json:"accounts"`
+	// Pricing 是模型当前的单价，价目表中没有该模型时为 null
+	Pricing *modelPrice `json:"pricing"`
+}
+
+// modelPrice 是模型每百万 token 的美元单价，Cached 为缓存命中输入单价
+type modelPrice struct {
+	Input  float64 `json:"input"`
+	Cached float64 `json:"cached"`
+	Output float64 `json:"output"`
 }
 
 // listModels 返回各就绪账户模型目录的合集
 func (s *server) listModels(w http.ResponseWriter, r *http.Request) {
-	models, err := s.deps.Service.Models(r.Context())
+	models, err := s.deps.Service.AllModels(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "models_failed", err.Error())
 		return
@@ -336,6 +349,9 @@ func (s *server) listModels(w http.ResponseWriter, r *http.Request) {
 	listed := make([]adminModel, len(models))
 	for i, model := range models {
 		listed[i] = adminModel{Model: model, Accounts: counts[model.ID]}
+		if input, cached, output, ok := requestdb.Price(model.ID, time.Now()); ok {
+			listed[i].Pricing = &modelPrice{Input: input, Cached: cached, Output: output}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"models": listed})
 }
@@ -579,10 +595,15 @@ func (s *server) listLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, page)
 }
 
-// clearLogs 清空内存与账本中的日志
+// clearLogs 删除内存与账本中 before 查询参数（RFC 3339）时刻及之前的日志，之后写入的保留
 func (s *server) clearLogs(w http.ResponseWriter, r *http.Request) {
-	s.events.clearLogs()
-	if err := s.ledger.ClearLogs(r.Context()); err != nil {
+	before, err := time.Parse(time.RFC3339Nano, r.URL.Query().Get("before"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "before: "+err.Error())
+		return
+	}
+	s.events.clearLogs(before)
+	if err := s.ledger.ClearLogs(r.Context(), before); err != nil {
 		writeError(w, http.StatusInternalServerError, "logs_clear_failed", err.Error())
 		return
 	}

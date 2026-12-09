@@ -42,6 +42,7 @@ type openAIImageRequest struct {
 	N              int    `json:"n"`
 	Size           string `json:"size"`
 	Quality        string `json:"quality"`
+	Background     string `json:"background"`
 	ResponseFormat string `json:"response_format"`
 	Stream         bool   `json:"stream"`
 	// OutputFormat 与 OutputCompression 为输出图片的编码与 JPEG 压缩质量
@@ -87,7 +88,7 @@ func (s *server) handleOpenAIImageEdits(w http.ResponseWriter, r *http.Request) 
 	}
 	request := openAIImageRequest{
 		Model: r.FormValue("model"), Prompt: r.FormValue("prompt"), Size: r.FormValue("size"),
-		Quality: r.FormValue("quality"), ResponseFormat: r.FormValue("response_format"),
+		Quality: r.FormValue("quality"), Background: r.FormValue("background"), ResponseFormat: r.FormValue("response_format"),
 		OutputFormat: r.FormValue("output_format"), SafetyIdentifier: r.FormValue("safety_identifier"), User: r.FormValue("user"),
 	}
 	if value := strings.TrimSpace(r.FormValue("output_compression")); value != "" {
@@ -245,6 +246,10 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("n must be between 1 and %d", maxImageCount))
 		return
 	}
+	if request.Background == "transparent" {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "background transparent is not supported: the upstream image model only returns opaque images")
+		return
+	}
 	if request.Model == "" {
 		models, err := s.service.Models(r.Context())
 		if err != nil {
@@ -252,7 +257,7 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 			writeOpenAIRequestError(w, err)
 			return
 		}
-		request.Model = catalogModel(models, "image_generation")
+		request.Model = cmp.Or(catalogModel(models, "image_generation"), antigravity.DefaultImageModel)
 	}
 	config, target, err := openAIImageConfig(request.Size, request.Quality)
 	if err != nil {

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -39,14 +40,15 @@ type Options struct {
 	Ledger *requestdb.Store
 }
 
-// AccountStatus 表示管理端展示的账户状态，Cooldown 为各额度组或模型的不可用截止时间，Quota 为两组额度桶
+// AccountStatus 表示管理端展示的账户状态，Cooldown 为可清除的冷却（各额度组或模型的截止时间），Exhausted 为按额度摘要用完的额度组与恢复时刻，Quota 为两组额度桶
 type AccountStatus struct {
 	auth.Account
-	Ready    bool                     `json:"ready"`
-	Error    string                   `json:"error,omitempty"`
-	Active   int                      `json:"active"`
-	Cooldown map[string]time.Time     `json:"cooldown,omitempty"`
-	Quota    []antigravity.QuotaGroup `json:"quota,omitempty"`
+	Ready     bool                     `json:"ready"`
+	Error     string                   `json:"error,omitempty"`
+	Active    int                      `json:"active"`
+	Cooldown  map[string]time.Time     `json:"cooldown,omitempty"`
+	Exhausted map[string]time.Time     `json:"exhausted,omitempty"`
+	Quota     []antigravity.QuotaGroup `json:"quota,omitempty"`
 	// QuotaAt 是 Quota 的读取时间
 	QuotaAt time.Time `json:"quota_at,omitzero"`
 	// Shared 按额度组列出与该账户共享额度池的其他就绪账户，家庭方案的成员共享额度池并一起冷却
@@ -69,11 +71,17 @@ type Service struct {
 	mu            sync.Mutex
 	accounts      map[string]*account
 	failures      map[string]string
+	// failedRefresh 记下账户进入失败状态时的 refresh token，重新登录换用新 token 后 Refresh 自动恢复初始化
+	failedRefresh map[string]string
+	// lastUsed 记下各账户最近一次参与生成的时间，供后台空闲额度轮询跳过无活动的账户
+	lastUsed map[string]time.Time
 	// quotas 是各账户最近一次读到的额度摘要，账户移出调度与重新初始化后保留
 	quotas map[string]quotaRead
 	// catalogs 是各账户最近一次读到的公开目录，保存在 RUNTIME_DIR/catalogs，账户初始化完成前用于公开目录
 	catalogs map[string][]antigravity.CatalogModel
-	prompt   composerCache
+	// rawCatalogs 是各账户最近一次 fetchAvailableModels 的原始 JSON，用于语音模式回复本地模型配置
+	rawCatalogs map[string][]byte
+	prompt      composerCache
 	// proxies 是未设账户代理的账户共用的 PROXY 代理池，proxyCheck 请求立即检测代理池
 	proxies    *proxypool.Pool
 	proxyCheck chan struct{}
@@ -90,6 +98,8 @@ type Service struct {
 	firstEvents *firstEventStats
 	// hedges 是正在进行的备用请求数
 	hedges atomic.Int32
+	// catalogChecked 是不在任何账户目录、已为之重读过目录的模型名，由 mu 保护
+	catalogChecked map[string]struct{}
 }
 
 // composerCache 表示按档位与自定义档模板缓存的 Composer，key 由档位、system 模板与 user 模板组成
@@ -137,8 +147,11 @@ func New(store *auth.Store, options Options) (*Service, error) {
 		conversations: conversations,
 		accounts:      make(map[string]*account),
 		failures:      make(map[string]string),
+		failedRefresh: make(map[string]string),
+		lastUsed:      make(map[string]time.Time),
 		quotas:        make(map[string]quotaRead),
 		catalogs:      catalogs,
+		rawCatalogs:   make(map[string][]byte),
 		proxies:       proxypool.New(cfg.Proxies()),
 		proxyCheck:    make(chan struct{}, 1),
 		warmed:        loadWarmups(filepath.Join(cfg.RuntimeDir, warmupsFile)),
@@ -251,17 +264,64 @@ func latestQuota(snapshots []requestdb.QuotaSnapshot) (quotaRead, bool) {
 	return read, true
 }
 
-// Models 按账户顺序合并各就绪账户的目录，再并入尚未就绪的已启用账户上一次的目录并去重，按 public 合并 Agent 模型的档位，随后列出 MODEL_MAPPING 的别名；合并结果为空且有尚未就绪的已启用账户时返回 503 与各账户的原因
-func (s *Service) Models(context.Context) ([]antigravity.Model, error) {
-	catalog := s.pool.Models()
-	seen := make(map[string]bool, len(catalog))
-	for _, model := range catalog {
-		seen[model.ID] = true
+// Models 返回公开模型目录：AllModels 去掉 HIDE_MODELS 中的模型与指向它们的别名
+func (s *Service) Models(ctx context.Context) ([]antigravity.Model, error) {
+	return s.ModelsFor(ctx, "", nil)
+}
+
+// AllModels 按账户顺序合并各就绪账户的目录，再并入尚未就绪的已启用账户上一次的目录并去重，按 public 合并 Agent 模型的档位，随后列出 MODEL_MAPPING 的别名；合并结果为空且有尚未就绪的已启用账户时返回 503 与各账户的原因
+func (s *Service) AllModels(ctx context.Context) ([]antigravity.Model, error) {
+	return s.catalog("", nil, false)
+}
+
+// ModelsFor 按账户顺序合并指定账户（accountID）与 API key 允许的账户（accounts）交集的公开目录；均为空时合并全部账户
+func (s *Service) ModelsFor(_ context.Context, accountID string, accounts []string) ([]antigravity.Model, error) {
+	return s.catalog(accountID, accounts, true)
+}
+
+// catalog 合并 accountID 与 accounts 交集的账户目录，visible 为真时去掉 HIDE_MODELS 中的模型
+func (s *Service) catalog(accountID string, accounts []string, visible bool) ([]antigravity.Model, error) {
+	allowed := func(id string) bool {
+		if len(accounts) > 0 && !slices.Contains(accounts, id) {
+			return false
+		}
+		if accountID != "" && id != accountID {
+			return false
+		}
+		return true
 	}
 	records := s.store.Accounts()
+	var catalog []antigravity.CatalogModel
+	seen := make(map[string]bool)
 	var waiting, states []string
 	s.mu.Lock()
+	if accountID == "" && len(accounts) == 0 {
+		for _, model := range s.pool.Models() {
+			if !seen[model.ID] {
+				seen[model.ID] = true
+				catalog = append(catalog, model)
+			}
+		}
+	} else {
+		for _, record := range records {
+			if !allowed(record.ID) {
+				continue
+			}
+			if _, ready := s.pool.Status(record.ID); !ready {
+				continue
+			}
+			for _, model := range s.catalogs[record.ID] {
+				if !seen[model.ID] {
+					seen[model.ID] = true
+					catalog = append(catalog, model)
+				}
+			}
+		}
+	}
 	for _, record := range records {
+		if !allowed(record.ID) {
+			continue
+		}
 		if _, ready := s.pool.Status(record.ID); ready || !record.Enabled {
 			continue
 		}
@@ -279,7 +339,28 @@ func (s *Service) Models(context.Context) ([]antigravity.Model, error) {
 	if len(catalog) == 0 && len(waiting) > 0 {
 		return nil, &Error{Status: http.StatusServiceUnavailable, Message: "账户尚未就绪，还没有模型目录\n" + strings.Join(waiting, "\n"), States: states}
 	}
-	return s.aliases(public(catalog)), nil
+	if !visible {
+		return s.aliases(public(catalog), seen), nil
+	}
+	cfg := s.live.Load()
+	keyAccounts := accounts
+	if accountID != "" {
+		keyAccounts = nil
+	}
+	catalog = slices.DeleteFunc(catalog, func(model antigravity.CatalogModel) bool {
+		_, ok := hidden(cfg, model)
+		drop := ok || accountID == "" && !usable(cfg, model, keyAccounts)
+		seen[model.ID] = seen[model.ID] && !drop
+		return drop
+	})
+	return slices.DeleteFunc(s.aliases(public(catalog), seen), func(model antigravity.Model) bool {
+		target, err := s.resolve(model.ID, antigravity.GenerationConfig{})
+		if err != nil {
+			return false
+		}
+		_, ok := hidden(cfg, target, model.ID)
+		return ok || accountID == "" && !usable(cfg, target, keyAccounts, model.ID)
+	}), nil
 }
 
 // Accounts 返回账户库中全部账户及其就绪、错误、并发、冷却与额度，冷却按实时配置的额度保留比例计算
@@ -293,9 +374,12 @@ func (s *Service) Accounts() []AccountStatus {
 	s.mu.Unlock()
 	statuses := make([]AccountStatus, 0, len(records))
 	for _, record := range records {
-		status := AccountStatus{Account: *record, Error: failures[record.ID], Quota: renewed(usableQuota(quotas[record.ID].summary.Groups, catalogs[record.ID]), time.Now()), QuotaAt: quotas[record.ID].at}
+		status := AccountStatus{Account: *record, Error: cmp.Or(failures[record.ID], record.DisabledReason), Quota: renewed(usableQuota(quotas[record.ID].summary.Groups, catalogs[record.ID]), time.Now()), QuotaAt: quotas[record.ID].at}
 		if state, ok := s.pool.Status(record.ID); ok {
-			status.Ready, status.Active, status.Cooldown = true, state.Active, state.Cooldown
+			status.Ready, status.Active, status.Cooldown, status.Exhausted = true, state.Active, state.Cooldown, state.Exhausted
+			for group := range state.Exhausted {
+				delete(status.Cooldown, group)
+			}
 			for _, group := range []string{antigravity.QuotaGroupGemini, antigravity.QuotaGroupArgon, antigravity.QuotaGroupThirdParty} {
 				if peers := s.pool.Peers(record.ID, group); len(peers) > 0 {
 					if status.Shared == nil {
@@ -397,7 +481,7 @@ func (s *Service) Refresh(ctx context.Context) error {
 			continue
 		}
 		s.mu.Lock()
-		paused := pausedFailure(s.failures[record.ID])
+		paused := pausedFailure(s.failures[record.ID]) && (s.failedRefresh[record.ID] == "" || s.failedRefresh[record.ID] == token.RefreshToken)
 		s.mu.Unlock()
 		if paused {
 			continue
@@ -428,6 +512,12 @@ func (s *Service) Refresh(ctx context.Context) error {
 	for id := range s.failures {
 		if !known[id] {
 			delete(s.failures, id)
+			delete(s.failedRefresh, id)
+		}
+	}
+	for id := range s.lastUsed {
+		if !known[id] {
+			delete(s.lastUsed, id)
 		}
 	}
 	for id := range s.quotas {
@@ -450,6 +540,7 @@ func (s *Service) forget() {
 				continue
 			}
 			delete(s.catalogs, id)
+			delete(s.rawCatalogs, id)
 			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
 				slog.Warn("删除已移除账户的运行数据失败 | 错误="+err.Error(), "source", id)
 			}
@@ -471,9 +562,11 @@ func verifyReason(body []byte) string {
 }
 
 // pausedFailure 判断移出调度的原因是否应跳过自动刷新与定时重试
-// 需要验证的账户由 Verify 恢复，缺少产品许可的账户由 Verify 或读额度成功时恢复
+// 需要验证的账户由 Verify 恢复，缺少产品许可的账户由 Verify 或读额度成功时恢复，invalid_grant 的账户由重新登录或手动 Verify 恢复
 func pausedFailure(reason string) bool {
-	return strings.HasPrefix(reason, verifyReason(nil)) || strings.HasPrefix(reason, licenseReason(""))
+	return strings.HasPrefix(reason, verifyReason(nil)) ||
+		strings.HasPrefix(reason, licenseReason("")) ||
+		strings.Contains(strings.ToLower(reason), "invalid_grant")
 }
 
 // RetryFailed 依次重新初始化启用中但初始化失败或认证失败的账户，相邻两次之间相隔 pace，返回重试的账户数与仍失败的账户数；需要验证的账户只由 Verify 恢复，缺少产品许可的账户由 Verify 或之后读额度成功时恢复
@@ -505,6 +598,9 @@ func (s *Service) proxy(record *auth.Account) antigravity.Proxy {
 		id := record.ID
 		return func(request *http.Request) (*url.URL, error) {
 			if proxy := s.proxies.Assign(id); proxy != "" {
+				if s.proxies.Stale(proxyRecheck) {
+					s.requestProxyCheck()
+				}
 				return url.Parse(proxy)
 			}
 			return s.live.Load().ProxyURL(request)
@@ -559,6 +655,7 @@ func (s *Service) initialize(ctx context.Context, record *auth.Account, warm boo
 	proxy := s.proxy(record)
 	source := s.tokenSource(record, token, proxy)
 	client := antigravity.NewClient(record.ID, source, record.Device, proxy)
+	client.SetProxyReporter(s.proxies.Report)
 	client.Observe(s.observe(record.ID, client))
 	path := s.hubPath(record.ID)
 	client.SetHub(loadHub(path), saveHub(path))
@@ -593,13 +690,19 @@ func (s *Service) initialize(ctx context.Context, record *auth.Account, warm boo
 		cancel()
 		return nil
 	}
-	s.remove(record.ID)
+	if previous := s.accounts[record.ID]; previous != nil {
+		previous.cancel()
+	}
 	if running != nil && running.refresh != token.RefreshToken && s.pool.Reset(record.ID) {
 		go s.saveCooldowns()
+	}
+	if stored, ok := s.store.Account(record.ID); ok {
+		record = &stored
 	}
 	current := &account{id: record.ID, proxy: record.Proxy, refresh: token.RefreshToken, client: client, source: source, device: record.Device, cancel: cancel}
 	s.accounts[record.ID] = current
 	delete(s.failures, record.ID)
+	delete(s.failedRefresh, record.ID)
 	s.pool.Set(record.ID, s.catalogs[record.ID])
 	s.pool.Profile(record.ID, record.Priority, assisted(*record, initialization.Assist).Rank())
 	s.pool.Credits(record.ID, record.AICredits)
@@ -619,6 +722,9 @@ func (s *Service) observe(id string, client *antigravity.Client) func(antigravit
 			}
 			if observed.Settings != nil {
 				record.Region = observed.Settings.RegionCode
+				if updated, ok := record.Device.ApplyRegion(record.Region); ok {
+					record.Device = updated
+				}
 			}
 		})
 		if err != nil {
@@ -633,6 +739,9 @@ func (s *Service) observe(id string, client *antigravity.Client) func(antigravit
 		case observed.Catalog != nil:
 			models := observed.Catalog.PublicModels()
 			s.mu.Lock()
+			if len(observed.Catalog.Raw) > 0 {
+				s.rawCatalogs[id] = bytes.Clone(observed.Catalog.Raw)
+			}
 			s.setModels(id, models)
 			if current := s.accounts[id]; current != nil && current.client == client {
 				s.pool.Set(id, models)
@@ -651,10 +760,26 @@ func (s *Service) account(id string) *account {
 	return s.accounts[id]
 }
 
-// stop 把账户移出调度并记下原因，调用方持有 s.mu
+// stop 把账户移出调度并记下原因与当前 refresh token，调用方持有 s.mu
 func (s *Service) stop(id, reason string) {
+	refresh := ""
+	if current := s.accounts[id]; current != nil {
+		refresh = current.refresh
+	} else if token := s.store.Token(id); token != nil {
+		refresh = token.RefreshToken
+	}
 	s.remove(id)
 	s.failures[id] = reason
+	if refresh != "" {
+		s.failedRefresh[id] = refresh
+	}
+}
+
+// touchUsed 记下账户参与生成、媒体与 Live 请求的时刻，供后台额度轮询判断账户是否处于空闲状态
+func (s *Service) touchUsed(id string) {
+	s.mu.Lock()
+	s.lastUsed[id] = time.Now()
+	s.mu.Unlock()
 }
 
 // remove 停止账户的周期请求并移出调度，调用方持有 s.mu
@@ -713,6 +838,7 @@ func (s *Service) RefreshQuota(ctx context.Context, id string) error {
 	} else {
 		proxy := s.proxy(&record)
 		client = antigravity.NewClient(id, s.tokenSource(&record, s.store.Token(id), proxy), record.Device, proxy)
+		client.SetProxyReporter(s.proxies.Report)
 		client.Observe(s.observe(id, client))
 		if record.AuthMethod == antigravity.AuthMethodEnterprise {
 			_, err = client.BusinessAssist(ctx)
@@ -744,7 +870,7 @@ func licenseReason(message string) string {
 	return "缺少产品许可：" + message
 }
 
-// RefreshQuotas 读取全部账户的额度摘要，同时最多 quotaWorkers 个，返回读取失败的账户及原因
+// RefreshQuotas 读取已启用且未处于暂停失败状态（待验证、缺少许可、invalid_grant）的账户的额度摘要，同时最多 quotaWorkers 个，返回读取失败的账户及原因
 func (s *Service) RefreshQuotas(ctx context.Context) map[string]error {
 	var (
 		mu      sync.Mutex
@@ -752,14 +878,14 @@ func (s *Service) RefreshQuotas(ctx context.Context) map[string]error {
 		failed  = map[string]error{}
 		slots   = make(chan struct{}, quotaWorkers)
 	)
-	for _, record := range s.store.Accounts() {
+	for _, id := range s.ScheduledQuotaAccounts() {
 		slots <- struct{}{}
 		workers.Go(func() {
 			defer func() { <-slots }()
-			if err := s.RefreshQuota(ctx, record.ID); err != nil {
-				slog.WarnContext(ctx, "读取额度摘要失败 | 错误="+err.Error(), "source", record.ID)
+			if err := s.RefreshQuota(ctx, id); err != nil {
+				slog.WarnContext(ctx, "读取额度摘要失败 | 错误="+err.Error(), "source", id)
 				mu.Lock()
-				failed[record.ID] = err
+				failed[id] = err
 				mu.Unlock()
 			}
 		})
@@ -768,23 +894,81 @@ func (s *Service) RefreshQuotas(ctx context.Context) map[string]error {
 	return failed
 }
 
+// ScheduledQuotaAccounts 返回参与后台定时额度轮询调度的账户 ID：已启用且未处于暂停失败状态（待验证、缺少许可、invalid_grant）
+func (s *Service) ScheduledQuotaAccounts() []string {
+	records := s.store.Accounts()
+	ids := make([]string, 0, len(records))
+	s.mu.Lock()
+	for _, record := range records {
+		if record.Enabled && !pausedFailure(s.failures[record.ID]) {
+			ids = append(ids, record.ID)
+		}
+	}
+	s.mu.Unlock()
+	return ids
+}
+
+// RefreshActiveQuota 供后台错峰定时任务读取单个账户的额度：跳过停用、待验证、缺少许可、invalid_grant 与空闲账户，返回本次是否发出上游读取
+func (s *Service) RefreshActiveQuota(ctx context.Context, id string) (bool, error) {
+	record, ok := s.store.Account(id)
+	if !ok || !record.Enabled {
+		return false, nil
+	}
+	s.mu.Lock()
+	paused := pausedFailure(s.failures[id])
+	s.mu.Unlock()
+	if paused || !s.shouldPollQuota(id, time.Now()) {
+		return false, nil
+	}
+	return true, s.RefreshQuota(ctx, id)
+}
+
+// shouldPollQuota 判断账户在后台定时额度轮询中是否需要读取额度：最近有过生成或有已过重置时刻的耗尽桶时返回 true
+func (s *Service) shouldPollQuota(id string, now time.Time) bool {
+	s.mu.Lock()
+	read := s.quotas[id]
+	used := s.lastUsed[id]
+	_, ready := s.accounts[id]
+	s.mu.Unlock()
+	if !ready {
+		return false
+	}
+	if read.at.IsZero() && s.live.Load().WeeklyQuotaWarmup {
+		return true
+	}
+	if used.After(read.at) {
+		return true
+	}
+	for _, group := range read.summary.Groups {
+		for _, bucket := range group.Buckets {
+			if bucket.RemainingFraction < 1 {
+				if reset, err := time.Parse(time.RFC3339, bucket.ResetTime); err == nil && !now.Before(reset) && reset.After(read.at) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // configure 把实时配置的单账户并发上限、调度策略与额度保留比例交给账户池
 func (s *Service) configure(cfg *config.Config) {
 	s.pool.Configure(cfg.AccountConcurrency, cfg.RoutingStrategy == "fill-first")
 	s.pool.Reserve(float64(cfg.QuotaReservePercent) / 100)
 }
 
-// composer 返回实时配置档位对应的 Composer，档位或自定义档的模板变化时重建
+// composer 返回实时配置版本与档位对应的 Composer，版本、档位或自定义档模板变化时重建
 func (s *Service) composer(cfg *config.Config) (*prompt.Composer, error) {
+	version := cfg.ClientVersion
 	tier := prompt.Tier(cfg.SystemPrompt)
 	custom := prompt.Custom{System: cfg.SystemPromptTemplate, User: cfg.SystemPromptUserTemplate}
-	key := string(tier) + "\x00" + custom.System + "\x00" + custom.User
+	key := version + "\x00" + string(tier) + "\x00" + custom.System + "\x00" + custom.User
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.prompt.composer != nil && s.prompt.key == key {
 		return s.prompt.composer, nil
 	}
-	composer, err := prompt.New(tier, custom)
+	composer, err := prompt.NewForVersion(version, tier, custom)
 	if err != nil {
 		return nil, err
 	}

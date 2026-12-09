@@ -36,6 +36,9 @@ export function PasswordInput({
         aria-label={shown ? hideLabel : showLabel}
         aria-pressed={shown}
         disabled={props.disabled}
+        onMouseDown={(event) => {
+          event.preventDefault()
+        }}
         onClick={() => {
           setShown(!shown)
         }}

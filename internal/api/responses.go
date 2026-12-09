@@ -210,8 +210,13 @@ type storedItem struct {
 	Raw json.RawMessage
 }
 
-// responseStateCapacity 是保存的续接节点上限，超过时淘汰最早保存的节点
-const responseStateCapacity = 256
+const (
+	// responseStateCapacity 是保存的续接节点上限，超过时淘汰最早保存的节点
+	responseStateCapacity = 256
+	// responseStateCacheItemLimit 与 responseStateCacheBytes 限制 persist 启用时内存中保留的已落盘节点正文体积，超过时仅留索引、按需从持久层读取
+	responseStateCacheItemLimit = 256 << 10
+	responseStateCacheBytes     = 8 << 20
+)
 
 // responseHistory 是续接起点的响应 ID 及其按顺序展开的完整上下文
 type responseHistory struct {
@@ -220,68 +225,215 @@ type responseHistory struct {
 	Contents           []antigravity.Content
 	InlineInstructions []string
 	Items              []storedItem
+	// Steps 为 Interactions 续接链上各交互的请求输入步骤，按保存顺序排列
+	Steps []json.RawMessage
 }
 
-// StateStore 持久保存续接节点，服务重启后由 Load 按保存顺序读回
+// StateStore 持久保存续接节点：Index 按保存顺序返回服务启动前保存的节点索引，Read 在访问时读出节点正文
 type StateStore interface {
-	Load() []SavedState
-	Save(saved []SavedState, removed []string)
+	Index() []StateNode
+	Read(id string) ([]byte, bool)
+	Save(saved []SavedState, removed []string) error
+}
+
+// StateNode 是已保存续接节点的 ID 与续接起点
+type StateNode struct {
+	ID       string
+	ParentID string
 }
 
 // SavedState 是写入 StateStore 的一个续接节点
 type SavedState struct {
-	ID   string
-	Data []byte
+	ID       string
+	ParentID string
+	Data     []byte
 }
 
-// responseStateStore 按保存顺序保存续接节点
+// responseStateStore 按保存顺序保存续接节点，persist 启用时仅常驻节点索引与预算内的正文，其余按需从持久层读取
 type responseStateStore struct {
-	mu      sync.Mutex
-	states  map[string]responseState
+	mu sync.Mutex
+	// states 是正文已载入内存的节点
+	states map[string]responseState
+	// parents 是全部节点的续接起点，正文还在 persist 中的节点也在其中
+	parents map[string]string
 	order   []string
-	persist StateStore
+	// streams 独立保留后台流式响应与交互的事件记录，节点正文落盘释放后仍可续传
+	streams map[string]*streamLog
+	// sizes 与 cachedBytes 记录 persist 启用时留在 states 中的已落盘节点估算字节数
+	sizes       map[string]int
+	cachedBytes int
+	// versions 标记每个节点的内存版本，落盘提交后只处理版本未变的节点
+	versions    map[string]uint64
+	nextVersion uint64
+	persist     StateStore
+	// committed 在最近一次排队的写入提交完成时关闭，写入按排队顺序提交
+	committed chan struct{}
 }
 
-// newResponseStateStore 创建续接节点存储，persist 非空时读回其中保存的节点并把之后的变化写入它
+// newResponseStateStore 创建续接节点存储，persist 非空时读回其中保存的节点索引，正文在访问时载入，之后的变化写入 persist
 func newResponseStateStore(persist StateStore) *responseStateStore {
-	store := &responseStateStore{states: make(map[string]responseState, responseStateCapacity), persist: persist}
+	committed := make(chan struct{})
+	close(committed)
+	store := &responseStateStore{
+		states:    make(map[string]responseState, responseStateCapacity),
+		parents:   make(map[string]string, responseStateCapacity),
+		streams:   make(map[string]*streamLog),
+		sizes:     make(map[string]int, responseStateCapacity),
+		versions:  make(map[string]uint64, responseStateCapacity),
+		persist:   persist,
+		committed: committed,
+	}
 	if persist == nil {
 		return store
 	}
-	for _, saved := range persist.Load() {
-		var state responseState
-		if json.Unmarshal(saved.Data, &state) == nil {
-			store.states[saved.ID] = state
-			store.order = append(store.order, saved.ID)
-		}
+	for _, node := range persist.Index() {
+		store.parents[node.ID] = node.ParentID
+		store.order = append(store.order, node.ID)
 	}
 	return store
 }
 
-// persistLocked 把仍存在且已结束的节点写入 persist，并删除已移除的节点
-func (store *responseStateStore) persistLocked(saved, removed []string) {
-	if store.persist == nil {
+// recordStreamLocked 把后台流式事件记录独立保存在内存索引中，避免正文释放后丢失流状态
+func (store *responseStateStore) recordStreamLocked(id string, state responseState) {
+	switch {
+	case state.Record != nil && state.Record.Stream != nil:
+		store.streams[id] = state.Record.Stream
+	case state.Interaction != nil && state.Interaction.stream != nil:
+		store.streams[id] = state.Interaction.stream
+	}
+}
+
+// attachStreamLocked 为从持久层读出的节点回填仍在内存中的后台事件记录
+func (store *responseStateStore) attachStreamLocked(id string, state *responseState) {
+	stream := store.streams[id]
+	if stream == nil {
 		return
 	}
+	if state.Record != nil && state.Record.Stream == nil {
+		state.Record.Stream = stream
+	}
+	if state.Interaction != nil && state.Interaction.stream == nil {
+		state.Interaction.stream = stream
+	}
+}
+
+// cacheLocked 在预算内把已落盘节点正文保留在 states 中，超出总预算时按写入顺序释放最旧的已落盘正文
+func (store *responseStateStore) cacheLocked(id string, state responseState, size int) {
+	if old, exists := store.sizes[id]; exists {
+		store.cachedBytes -= old
+		delete(store.sizes, id)
+	}
+	if size > responseStateCacheItemLimit {
+		delete(store.states, id)
+		return
+	}
+	store.states[id] = state
+	store.sizes[id] = size
+	store.cachedBytes += size
+	for _, candidate := range store.order {
+		if store.cachedBytes <= responseStateCacheBytes {
+			break
+		}
+		if candidate == id {
+			continue
+		}
+		if old, exists := store.sizes[candidate]; exists {
+			delete(store.states, candidate)
+			delete(store.sizes, candidate)
+			store.cachedBytes -= old
+		}
+	}
+}
+
+// stateLocked 返回节点，正文还在 persist 中时按需读出并在预算内保留于内存
+func (store *responseStateStore) stateLocked(id string) (responseState, bool) {
+	if state, exists := store.states[id]; exists {
+		return state, true
+	}
+	if _, exists := store.parents[id]; !exists {
+		return responseState{}, false
+	}
+	data, ok := store.persist.Read(id)
+	var state responseState
+	if !ok || json.Unmarshal(data, &state) != nil {
+		return responseState{}, false
+	}
+	store.attachStreamLocked(id, &state)
+	if len(data) <= responseStateCacheItemLimit {
+		store.cacheLocked(id, state, len(data))
+	}
+	return state, true
+}
+
+// putLocked 保存节点并记录它的续接起点
+func (store *responseStateStore) putLocked(id string, state responseState) {
+	store.nextVersion++
+	store.versions[id] = store.nextVersion
+	if old, exists := store.sizes[id]; exists {
+		store.cachedBytes -= old
+		delete(store.sizes, id)
+	}
+	store.states[id] = state
+	store.parents[id] = state.ParentID
+	store.recordStreamLocked(id, state)
+}
+
+// persistLocked 编码仍存在且已结束的节点并排队删除已移除的节点，返回按排队顺序提交这次写入的函数，调用方释放 mu 后调用
+func (store *responseStateStore) persistLocked(saved, removed []string) func() {
+	if store.persist == nil {
+		return func() {}
+	}
+	type savedVersion struct {
+		id      string
+		version uint64
+		size    int
+	}
 	states := make([]SavedState, 0, len(saved))
+	tracked := make([]savedVersion, 0, len(saved))
 	for _, id := range saved {
 		if state, exists := store.states[id]; exists && state.finished() {
 			data, _ := json.Marshal(state)
-			states = append(states, SavedState{ID: id, Data: data})
+			states = append(states, SavedState{ID: id, ParentID: state.ParentID, Data: data})
+			tracked = append(tracked, savedVersion{id: id, version: store.versions[id], size: len(data)})
 		}
 	}
-	store.persist.Save(states, removed)
+	previous, done := store.committed, make(chan struct{})
+	store.committed = done
+	return func() {
+		<-previous
+		if err := store.persist.Save(states, removed); err == nil && len(tracked) > 0 {
+			store.mu.Lock()
+			for _, item := range tracked {
+				if store.versions[item.id] != item.version {
+					continue
+				}
+				state, exists := store.states[item.id]
+				if !exists {
+					continue
+				}
+				store.cacheLocked(item.id, state, item.size)
+			}
+			store.mu.Unlock()
+		}
+		close(done)
+	}
 }
 
-// finished 返回节点的响应是否已不在进行中
+// finished 返回节点的响应或交互是否已不在进行中
 func (state responseState) finished() bool {
-	if state.Record == nil {
+	var object json.RawMessage
+	switch {
+	case state.Record != nil:
+		object = state.Record.Shell
+	case state.Interaction != nil:
+		object = state.Interaction.object
+	default:
 		return true
 	}
 	var status struct {
 		Status string `json:"status"`
 	}
-	_ = json.Unmarshal(state.Record.Shell, &status)
+	_ = json.Unmarshal(object, &status)
 	return status.Status != "queued" && status.Status != "in_progress"
 }
 
@@ -290,23 +442,26 @@ func (store *responseStateStore) Load(id string) (responseHistory, bool) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	history := responseHistory{ID: id, Contents: make([]antigravity.Content, 0), InlineInstructions: make([]string, 0)}
-	if state, exists := store.states[id]; exists && state.Record != nil {
-		history.Model = state.Record.Model
-	}
 	chain := make([]responseState, 0)
-	for id != "" {
-		state, exists := store.states[id]
+	for cursor := id; cursor != ""; {
+		state, exists := store.stateLocked(cursor)
 		if !exists {
 			return responseHistory{}, false
 		}
 		chain = append(chain, state)
-		id = state.ParentID
+		cursor = state.ParentID
+	}
+	if len(chain) > 0 && chain[0].Record != nil {
+		history.Model = chain[0].Record.Model
 	}
 	for index := len(chain) - 1; index >= 0; index-- {
 		history.Contents = append(history.Contents, cloneResponseContents(chain[index].Contents)...)
 		history.InlineInstructions = append(history.InlineInstructions, chain[index].InlineInstructions...)
 		if record := chain[index].Record; record != nil {
 			history.Items = append(append(history.Items, record.Input...), record.Output...)
+		}
+		if record := chain[index].Interaction; record != nil {
+			history.Steps = append(append(history.Steps, record.inherited...), record.input...)
 		}
 	}
 	return history, true
@@ -321,49 +476,85 @@ func (store *responseStateStore) Store(id string, previous responseHistory, resu
 	}
 	state.InlineInstructions = append([]string(nil), state.InlineInstructions...)
 	store.mu.Lock()
-	defer store.mu.Unlock()
-	if _, exists := store.states[previous.ID]; previous.ID != "" && !exists {
+	if _, exists := store.parents[previous.ID]; previous.ID != "" && !exists {
 		state.ParentID = ""
 		state.Contents = append(cloneResponseContents(previous.Contents), state.Contents...)
 		state.InlineInstructions = append(append([]string(nil), previous.InlineInstructions...), state.InlineInstructions...)
 		if state.Record != nil {
 			state.Record.Input = append(append([]storedItem(nil), previous.Items...), state.Record.Input...)
 		}
+		if state.Interaction != nil {
+			merged := *state.Interaction
+			merged.inherited = append(append([]json.RawMessage(nil), previous.Steps...), state.Interaction.inherited...)
+			state.Interaction = &merged
+		}
 	}
-	if _, exists := store.states[id]; !exists {
+	if _, exists := store.parents[id]; !exists {
 		store.order = append(store.order, id)
 	}
-	store.states[id] = state
+	store.putLocked(id, state)
 	saved, removed := []string{id}, []string(nil)
 	for len(store.order) > responseStateCapacity {
 		evicted := store.order[0]
+		store.order[0] = ""
 		store.order = store.order[1:]
 		saved = append(saved, store.removeLocked(evicted)...)
 		removed = append(removed, evicted)
 	}
-	store.persistLocked(saved, removed)
+	if cap(store.order) > responseStateCapacity*2 && len(store.order) <= responseStateCapacity {
+		compacted := make([]string, len(store.order), responseStateCapacity+1)
+		copy(compacted, store.order)
+		store.order = compacted
+	}
+	commit := store.persistLocked(saved, removed)
+	store.mu.Unlock()
+	commit()
 }
 
 // removeLocked 删除一个节点，并把它的上下文并入以它为续接起点的子节点，返回这些子节点的 ID
 func (store *responseStateStore) removeLocked(id string) []string {
-	parent := store.states[id]
+	parent, _ := store.stateLocked(id)
 	var children []string
-	for childID, child := range store.states {
-		if child.ParentID != id {
-			continue
+	for childID, parentID := range store.parents {
+		if parentID == id {
+			children = append(children, childID)
 		}
+	}
+	singleChild := len(children) == 1
+	for _, childID := range children {
+		child, _ := store.stateLocked(childID)
 		child.ParentID = parent.ParentID
-		child.Contents = append(cloneResponseContents(parent.Contents), child.Contents...)
-		child.InlineInstructions = append(append([]string(nil), parent.InlineInstructions...), child.InlineInstructions...)
+		if singleChild {
+			child.Contents = append(parent.Contents, child.Contents...)
+			child.InlineInstructions = append(parent.InlineInstructions, child.InlineInstructions...)
+		} else {
+			child.Contents = append(cloneResponseContents(parent.Contents), child.Contents...)
+			child.InlineInstructions = append(append([]string(nil), parent.InlineInstructions...), child.InlineInstructions...)
+		}
 		if child.Record != nil && parent.Record != nil {
 			merged := *child.Record
-			merged.Input = append(append(append([]storedItem(nil), parent.Record.Input...), parent.Record.Output...), child.Record.Input...)
+			if singleChild {
+				merged.Input = append(append(parent.Record.Input, parent.Record.Output...), child.Record.Input...)
+			} else {
+				merged.Input = append(append(append([]storedItem(nil), parent.Record.Input...), parent.Record.Output...), child.Record.Input...)
+			}
 			child.Record = &merged
 		}
-		store.states[childID] = child
-		children = append(children, childID)
+		if child.Interaction != nil && parent.Interaction != nil {
+			merged := *child.Interaction
+			merged.inherited = append(append(append([]json.RawMessage(nil), parent.Interaction.inherited...), parent.Interaction.input...), child.Interaction.inherited...)
+			child.Interaction = &merged
+		}
+		store.putLocked(childID, child)
 	}
 	delete(store.states, id)
+	delete(store.parents, id)
+	delete(store.streams, id)
+	delete(store.versions, id)
+	if old, exists := store.sizes[id]; exists {
+		store.cachedBytes -= old
+		delete(store.sizes, id)
+	}
 	return children
 }
 
@@ -371,7 +562,7 @@ func (store *responseStateStore) removeLocked(id string) []string {
 func (store *responseStateStore) Stream(id string) (*streamLog, bool) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	state, exists := store.states[id]
+	state, exists := store.stateLocked(id)
 	if !exists || state.Record == nil || state.Record.Stream == nil {
 		return nil, false
 	}
@@ -382,7 +573,7 @@ func (store *responseStateStore) Stream(id string) (*streamLog, bool) {
 func (store *responseStateStore) Response(id string, include []string) (json.RawMessage, bool, bool) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	state, exists := store.states[id]
+	state, exists := store.stateLocked(id)
 	if !exists || state.Record == nil {
 		return nil, false, false
 	}
@@ -404,13 +595,13 @@ func (store *responseStateStore) Response(id string, include []string) (json.Raw
 func (store *responseStateStore) InputItems(id string) ([]storedItem, bool) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	state, exists := store.states[id]
+	state, exists := store.stateLocked(id)
 	if !exists || state.Record == nil {
 		return nil, false
 	}
 	items := append([]storedItem(nil), state.Record.Input...)
 	for parentID := state.ParentID; parentID != ""; {
-		parent, exists := store.states[parentID]
+		parent, exists := store.stateLocked(parentID)
 		if !exists {
 			break
 		}
@@ -425,13 +616,15 @@ func (store *responseStateStore) InputItems(id string) ([]storedItem, bool) {
 // Delete 删除 Responses 接口保存的响应，以它为起点的续接保留完整上下文
 func (store *responseStateStore) Delete(id string) bool {
 	store.mu.Lock()
-	defer store.mu.Unlock()
-	if _, exists := store.states[id]; !exists {
+	if _, exists := store.parents[id]; !exists {
+		store.mu.Unlock()
 		return false
 	}
 	children := store.removeLocked(id)
 	store.order = slices.DeleteFunc(store.order, func(value string) bool { return value == id })
-	store.persistLocked(children, []string{id})
+	commit := store.persistLocked(children, []string{id})
+	store.mu.Unlock()
+	commit()
 	return true
 }
 
@@ -454,7 +647,8 @@ func (store *responseStateStore) ResolveItems(raw json.RawMessage) (json.RawMess
 			continue
 		}
 		found := false
-		for _, state := range store.states {
+		for stateID := range store.parents {
+			state, _ := store.stateLocked(stateID)
 			if state.Record == nil {
 				continue
 			}
@@ -917,12 +1111,13 @@ func (request responsesRequest) toGenerateRequest(id string) (antigravity.Genera
 		}
 	}
 	return antigravity.GenerateRequest{
-		ID:       id,
-		Model:    request.Model,
-		System:   strings.Join(instructions, "\n"),
-		Contents: contents,
-		Config:   config,
-		Tools:    tools,
+		ID:         id,
+		Model:      request.Model,
+		System:     strings.Join(instructions, "\n"),
+		Contents:   contents,
+		Config:     config,
+		Tools:      tools,
+		Background: request.Background,
 	}, inlineInstructions, nil
 }
 
@@ -1375,7 +1570,7 @@ func mapResponsesTools(tools []responsesTool, choice json.RawMessage) (antigravi
 	if allowed != nil {
 		mapped = restrictAllowedTools(mapped, allowed)
 	}
-	mapped.ToolConfig = config
+	mapped.ToolConfig = searchOnlyChoice(config, mapped)
 	if mapped.Functions, err = upstreamFunctions(mapped.Functions); err != nil {
 		return antigravity.Tools{}, err
 	}

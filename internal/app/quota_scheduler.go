@@ -65,6 +65,11 @@ func (q *quotaScheduler) markRefreshed(id string, now time.Time) {
 	q.lastTick = now
 }
 
+// markSkipped 记录该账户本轮无需外联读取，推进该账户周期计时而不占用全局步长
+func (q *quotaScheduler) markSkipped(id string, now time.Time) {
+	q.lastRun[id] = now
+}
+
 // shouldHousekeep 判断是否应执行每周期一次的异常账户重试与周额度唤醒
 func (q *quotaScheduler) shouldHousekeep(now time.Time, interval time.Duration, accounts []string) bool {
 	if interval <= 0 || len(accounts) == 0 {

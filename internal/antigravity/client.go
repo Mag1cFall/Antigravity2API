@@ -101,6 +101,16 @@ func (e *UpstreamError) Reason() string {
 	return ""
 }
 
+// QuotaWindow 返回错误正文 details 中 ErrorInfo metadata 的 quotaWindow（如 5h），没有时为空
+func (e *UpstreamError) QuotaWindow() string {
+	for _, detail := range e.body().Error.Details {
+		if window := detail.Metadata["quotaWindow"]; window != "" {
+			return window
+		}
+	}
+	return ""
+}
+
 // anthropicError 表示 Claude 错误 message 中内嵌的 Anthropic 错误 JSON
 type anthropicError struct {
 	Error struct {
@@ -162,7 +172,7 @@ func (e *UpstreamError) ContentRejected() bool {
 	return e.Status == http.StatusTooManyRequests && e.Reason() == "" && e.RetryAt(time.Now()).IsZero()
 }
 
-// RetryAt 返回上游错误给出的恢复时刻：RetryInfo 的 retryDelay、ErrorInfo 的 quotaResetDelay、quotaResetTimeStamp 与响应头 Retry-After（秒数或 HTTP 日期）中最晚者；都没有时为零值
+// RetryAt 返回上游错误给出的恢复时刻：RetryInfo 的 retryDelay、ErrorInfo 的 quotaResetDelay、quotaResetTimeStamp、quotaResetUTCTimestamp 与响应头 Retry-After（秒数或 HTTP 日期）中最晚者；都没有时为零值
 func (e *UpstreamError) RetryAt(now time.Time) time.Time {
 	var latest time.Time
 	if seconds, err := strconv.ParseInt(e.RetryAfter, 10, 64); err == nil {
@@ -171,7 +181,7 @@ func (e *UpstreamError) RetryAt(now time.Time) time.Time {
 		latest = at
 	}
 	for _, detail := range e.body().Error.Details {
-		for _, value := range []string{detail.RetryDelay, detail.Metadata["quotaResetDelay"], detail.Metadata["quotaResetTimeStamp"]} {
+		for _, value := range []string{detail.RetryDelay, detail.Metadata["quotaResetDelay"], detail.Metadata["quotaResetTimeStamp"], detail.Metadata["quotaResetUTCTimestamp"]} {
 			at, err := time.Parse(time.RFC3339, value)
 			if delay, parsed := time.ParseDuration(value); parsed == nil {
 				at, err = now.Add(delay), nil
@@ -200,6 +210,7 @@ type Client struct {
 	mu      sync.Mutex
 	state   companionState
 	hub     hub
+	voice   voicePool
 	observe func(Observed)
 }
 
@@ -216,6 +227,15 @@ func (c *Client) Observe(observe func(Observed)) {
 	c.observe = observe
 }
 
+// SetProxyReporter 设置接收每次经代理发出上游请求结果的回调函数，供代理池按真实流量更新可用性
+func (c *Client) SetProxyReporter(report func(proxyURL string, latency time.Duration, err error)) {
+	for _, transport := range []*proxyTransport{c.web.Transport.(*proxyTransport), c.h2.Transport.(*proxyTransport)} {
+		transport.mu.Lock()
+		transport.report = report
+		transport.mu.Unlock()
+	}
+}
+
 // notify 把一次成功读取交给 Observe 设置的函数
 func (c *Client) notify(observed Observed) {
 	if c.observe != nil {
@@ -230,15 +250,35 @@ func NewClient(account string, source oauth2.TokenSource, device Device, proxy P
 	multiplexed := newProxyTransport(proxy, http2Transport)
 	return &Client{
 		account: account,
-		http:    &http.Client{Transport: &oauth2.Transport{Source: source, Base: plain}},
+		http:    &http.Client{Transport: &tokenTransport{source: source, base: plain}},
 		web:     &http.Client{Transport: plain},
 		h2:      &http.Client{Transport: multiplexed},
-		auth:    &http.Client{Transport: &oauth2.Transport{Source: source, Base: multiplexed}},
+		auth:    &http.Client{Transport: &tokenTransport{source: source, base: multiplexed}},
 		source:  source,
 		proxy:   proxy,
 		base:    EndpointDaily,
 		device:  device,
 	}
+}
+
+// tokenTransport 以请求的 ctx 取得 access token 后加上 Authorization 头交给 base，请求取消时不再等待刷新
+type tokenTransport struct {
+	source oauth2.TokenSource
+	base   http.RoundTripper
+}
+
+// RoundTrip 经 tokenContext 以请求的 ctx 取得 access token 后加上 Authorization 头交给 base
+func (t *tokenTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	token, err := tokenContext(request.Context(), t.source)
+	if err != nil {
+		if request.Body != nil {
+			request.Body.Close()
+		}
+		return nil, err
+	}
+	authorized := request.Clone(request.Context())
+	token.SetAuthHeader(authorized)
+	return t.base.RoundTrip(authorized)
 }
 
 const (
@@ -294,6 +334,7 @@ type proxyTransport struct {
 	build      func(Proxy) *http.Transport
 	mu         sync.Mutex
 	transports map[string]*http.Transport
+	report     func(string, time.Duration, error)
 }
 
 // newProxyTransport 返回按 proxy 选出的代理以 build 创建 Transport 的 proxyTransport
@@ -320,8 +361,14 @@ func (t *proxyTransport) RoundTrip(request *http.Request) (*http.Response, error
 		transport = t.build(func(*http.Request) (*url.URL, error) { return proxy, nil })
 		t.transports[key] = transport
 	}
+	report := t.report
 	t.mu.Unlock()
-	return transport.RoundTrip(request)
+	started := time.Now()
+	response, err := transport.RoundTrip(request)
+	if key != "" && report != nil && request.Context().Err() == nil {
+		report(key, time.Since(started), err)
+	}
+	return response, err
 }
 
 // connTrace 记录一次上游请求的连接经过：是否拿到连接、连接是否复用与空闲时长、请求是否写完、是否收到响应首字节与代理方案
@@ -404,6 +451,7 @@ type Tier struct {
 	UpgradeSubscriptionText string   `json:"upgradeSubscriptionText,omitempty"`
 	UpgradeSubscriptionURI  string   `json:"upgradeSubscriptionUri,omitempty"`
 	UpgradeButtonText       string   `json:"upgradeButtonText,omitempty"`
+	UsesGCPTos              bool     `json:"usesGcpTos,omitempty"`
 	AvailableCredits        []Credit `json:"availableCredits"`
 }
 
@@ -428,6 +476,14 @@ func (r LoadCodeAssistResponse) tier() string {
 		return r.PaidTier.ID
 	}
 	return r.CurrentTier.ID
+}
+
+// usesGCPTos 返回账户当前或付费套餐是否受 GCP 服务条款约束（企业账户）
+func (r LoadCodeAssistResponse) usesGCPTos() bool {
+	if r.PaidTier != nil && r.PaidTier.UsesGCPTos {
+		return true
+	}
+	return r.CurrentTier.UsesGCPTos
 }
 
 // IneligibleTier 表示账户不能使用的套餐及原因，如 RESTRICTED_AGE 的年龄验证
@@ -516,7 +572,11 @@ func (c *Client) Initialize(ctx context.Context) (Initialization, error) {
 	})
 	experiments := func() error {
 		if c.listExperiments(ctx) == nil && pause(ctx, 113, 175) == nil {
-			c.fetchConfig(ctx)
+			if c.fetchConfig(ctx) == nil && c.routed() {
+				c.mu.Lock()
+				c.state.mendel = true
+				c.mu.Unlock()
+			}
 			if pause(ctx, 3, 15) == nil {
 				c.report()
 			}
@@ -608,16 +668,26 @@ func (c *Client) avatar(ctx context.Context, picture string) {
 	c.logRequest(request, response.StatusCode, started, nil)
 }
 
-// LoadCodeAssist 向指定端点查询套餐与项目，把项目记为后续请求的 project，付费套餐（没有时为当前套餐）、响应与耗时记入伴随状态
+// LoadCodeAssist 向指定端点查询套餐与项目，把项目记为后续请求的 project，付费套餐（没有时为当前套餐）、企业标记、响应与耗时记入伴随状态；首轮无付费套餐且返回项目时按官方 2.39.0 带项目再查一次
 func (c *Client) LoadCodeAssist(ctx context.Context, base string) (LoadCodeAssistResponse, error) {
 	started := time.Now()
 	var response LoadCodeAssistResponse
 	if err := c.post(ctx, base+"/v1internal:loadCodeAssist", assistRequest{Metadata: assistMetadata{IDEType: ideType}}, &response); err != nil {
 		return LoadCodeAssistResponse{}, err
 	}
+	if response.PaidTier == nil && response.CloudAICompanionProject != "" {
+		var retried LoadCodeAssistResponse
+		if err := c.post(ctx, base+"/v1internal:loadCodeAssist", assistRequest{CloudAICompanionProject: response.CloudAICompanionProject, Metadata: assistMetadata{IDEType: ideType}}, &retried); err == nil {
+			if retried.CloudAICompanionProject == "" {
+				retried.CloudAICompanionProject = response.CloudAICompanionProject
+			}
+			response = retried
+		}
+	}
 	latency := time.Since(started)
 	c.mu.Lock()
 	c.project, c.state.tier, c.state.assist, c.state.assistLatency = response.CloudAICompanionProject, response.tier(), response, latency
+	c.state.enterprise = base != EndpointDaily || response.usesGCPTos()
 	c.mu.Unlock()
 	c.notify(Observed{Assist: &response})
 	return response, nil
@@ -670,7 +740,8 @@ type assistMetadata struct {
 }
 
 type assistRequest struct {
-	Metadata assistMetadata `json:"metadata"`
+	CloudAICompanionProject string         `json:"cloudaicompanionProject,omitempty"`
+	Metadata                assistMetadata `json:"metadata"`
 }
 
 type projectRequest struct {

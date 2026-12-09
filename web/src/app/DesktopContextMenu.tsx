@@ -51,6 +51,23 @@ function replaceSelection(
   field.setSelectionRange(start + text.length, start + text.length)
 }
 
+// pasteIntoField 先向焦点元素派发带剪贴板文本的 paste 事件，事件未被处理时再替换选区
+function pasteIntoField(
+  field: HTMLInputElement | HTMLTextAreaElement,
+  start: number,
+  end: number,
+  text: string,
+) {
+  field.focus()
+  field.setSelectionRange(start, end)
+  const clipboardData = new DataTransfer()
+  clipboardData.setData('text/plain', text)
+  const event = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData })
+  const target = document.activeElement instanceof HTMLElement ? document.activeElement : field
+  if (!target.dispatchEvent(event)) return
+  replaceSelection(field, start, end, text)
+}
+
 // DesktopContextMenu 在桌面版中代替 WebView 的右键菜单：输入框中为剪切、复制、粘贴与全选（密码框不可剪切与复制），页面上有选中文字时为复制，其余位置不弹出菜单
 export function DesktopContextMenu() {
   const m = useMessages('app')
@@ -137,7 +154,7 @@ export function DesktopContextMenu() {
           <DropdownMenuItem
             onSelect={run(async (current) => {
               const text = await navigator.clipboard.readText()
-              if (current.field) replaceSelection(current.field, current.start, current.end, text)
+              if (current.field) pasteIntoField(current.field, current.start, current.end, text)
             })}
           >
             <ClipboardPaste size={16} aria-hidden className="text-foreground-muted" />

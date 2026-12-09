@@ -18,11 +18,36 @@ defaults:
 
 env:
   GOTOOLCHAIN: local
-  WAILS_VERSION: v3.0.0-beta.29
 
 jobs:
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22.23.3'
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Build Frontend
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: webui
+          path: internal/webui/dist
+          retention-days: 1
+
   checks:
+    needs: web
     uses: ./.github/workflows/checks.yml
+    with:
+      reuse-web: true
 
   version:
     runs-on: ubuntu-24.04
@@ -44,7 +69,7 @@ jobs:
           echo "numeric=$numeric" >> "$GITHUB_OUTPUT"
 
   headless:
-    needs: [checks, version]
+    needs: [web, version]
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -62,7 +87,7 @@ jobs:
       - uses: actions/setup-go@v7
         id: go
         with:
-          go-version: stable
+          go-version-file: go.mod
           cache: false
       - id: cache
         run: echo "key=go-headless-${TARGET/\//-}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}" >> "$GITHUB_OUTPUT"
@@ -94,7 +119,7 @@ jobs:
           retention-days: 7
 
   desktop-windows:
-    needs: [checks, version]
+    needs: [web, version]
     runs-on: ubuntu-24.04
     env:
       CGO_ENABLED: '0'
@@ -109,7 +134,7 @@ jobs:
       - uses: actions/setup-go@v7
         id: go
         with:
-          go-version: stable
+          go-version-file: go.mod
           cache: false
       - uses: actions/cache/restore@v5
         with:
@@ -119,14 +144,11 @@ jobs:
           key: go-windows-amd64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
           restore-keys: go-windows-amd64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
       - name: Install Packaging Tools
-        run: go install "github.com/wailsapp/wails/v3/cmd/wails3@$WAILS_VERSION"
+        run: sudo apt-get install -y --no-install-recommends binutils-mingw-w64-x86-64
       - name: Build Desktop Package
         run: |
-          mkdir -p bin dist
-          for file in info.json wails.exe.manifest; do
-            sed "s/\"0\.0\.0\"/\"$NUMERIC\"/g" "build/windows/$file" > "bin/$file"
-          done
-          wails3 generate syso -arch amd64 -icon build/windows/icon.ico -manifest bin/wails.exe.manifest -info bin/info.json -out cmd/antigravity2api/wails_windows_amd64.syso
+          mkdir -p dist
+          bash build/windows/syso.sh "$NUMERIC" cmd/antigravity2api/wails_windows_amd64.syso
           name="antigravity2api-${VERSION}-windows-amd64"
           mkdir -p "dist/$name"
           GOOS=windows GOARCH=amd64 go build -mod=readonly -tags desktop,production -trimpath -ldflags='-s -w -H windowsgui' -o "dist/$name/antigravity2api.exe" ./cmd/antigravity2api
@@ -144,7 +166,7 @@ jobs:
           retention-days: 7
 
   desktop-macos:
-    needs: [checks, version]
+    needs: [web, version]
     runs-on: macos-15
     env:
       CGO_ENABLED: '1'
@@ -162,7 +184,7 @@ jobs:
       - uses: actions/setup-go@v7
         id: go
         with:
-          go-version: stable
+          go-version-file: go.mod
           cache: false
       - uses: actions/cache/restore@v5
         with:
@@ -200,7 +222,7 @@ jobs:
           retention-days: 7
 
   desktop-linux:
-    needs: [checks, version]
+    needs: [web, version]
     strategy:
       matrix:
         include:
@@ -222,7 +244,7 @@ jobs:
       - uses: actions/setup-go@v7
         id: go
         with:
-          go-version: stable
+          go-version-file: go.mod
           cache: false
       - uses: actions/cache/restore@v5
         with:
@@ -255,7 +277,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [headless, desktop-windows, desktop-macos, desktop-linux]
+    needs: [checks, headless, desktop-windows, desktop-macos, desktop-linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -277,7 +299,7 @@ jobs:
 
   docker:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: headless
+    needs: [checks, headless]
     strategy:
       matrix:
         include:

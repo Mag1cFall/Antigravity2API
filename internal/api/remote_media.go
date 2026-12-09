@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"syscall"
 	"time"
@@ -23,17 +24,39 @@ const (
 	remoteMediaUserAgent = "Antigravity2API (+https://github.com/Mag1cFall/Antigravity2API)"
 	// remoteMediaMaxBytes 是单个外部媒体的大小上限
 	remoteMediaMaxBytes int64 = 512 << 20
+	// remoteMediaHeaderTimeout 是下载外部媒体等待响应头的超时
+	remoteMediaHeaderTimeout = 30 * time.Second
 	// geminiFilesURIPrefix 为 Gemini Files API 文件 URI 的前缀
 	geminiFilesURIPrefix = "https://generativelanguage.googleapis.com/v1beta/files/"
 )
 
+// remoteMediaProxyKey 用于在请求上下文中传递实时代理选择函数
+type remoteMediaProxyKey struct{}
+
+// withRemoteMediaProxy 把实时代理选择函数挂到请求上下文，供外部媒体下载使用
+func withRemoteMediaProxy(proxy antigravity.Proxy, next http.Handler) http.Handler {
+	if proxy == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), remoteMediaProxyKey{}, proxy)))
+	})
+}
+
+// remoteMediaProxyFrom 从请求上下文取出实时代理选择函数
+func remoteMediaProxyFrom(ctx context.Context) antigravity.Proxy {
+	proxy, _ := ctx.Value(remoteMediaProxyKey{}).(antigravity.Proxy)
+	return proxy
+}
+
 // remoteMediaClient 是下载外部媒体的 HTTP 客户端
 var remoteMediaClient = &http.Client{Transport: remoteMediaRoundTripper{direct: remoteMediaTransport()}}
 
-// remoteMediaTransport 返回直连的 Transport，在建立连接时拒绝实际连接的非公网地址
+// remoteMediaTransport 返回直连的 Transport，在建立连接时拒绝实际连接的非公网地址并限制响应头等待
 func remoteMediaTransport() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	transport.ResponseHeaderTimeout = remoteMediaHeaderTimeout
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
 		return checkRemoteMediaAddress(netip.MustParseAddrPort(address).Addr())
 	}}
@@ -41,14 +64,20 @@ func remoteMediaTransport() *http.Transport {
 	return transport
 }
 
-// remoteMediaRoundTripper 没有代理时交给 direct；进程环境变量为请求指定代理时解析并检查目标主机，经代理连接检查过的地址，TLS 仍按原主机名校验
+// remoteMediaRoundTripper 没有代理时交给 direct；实时配置或系统代理为请求指定代理时解析并检查目标主机，经代理连接检查过的地址，TLS 仍按原主机名校验
 type remoteMediaRoundTripper struct {
 	direct *http.Transport
 }
 
-// RoundTrip 按进程当前的代理环境变量发出请求
+// RoundTrip 按实时代理配置或进程代理环境变量发出请求
 func (t remoteMediaRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
-	proxy, err := httpproxy.FromEnvironment().ProxyFunc()(request.URL)
+	var proxy *url.URL
+	var err error
+	if selectProxy := remoteMediaProxyFrom(request.Context()); selectProxy != nil {
+		proxy, err = selectProxy(request)
+	} else {
+		proxy, err = httpproxy.FromEnvironment().ProxyFunc()(request.URL)
+	}
 	if err != nil {
 		return nil, err
 	}

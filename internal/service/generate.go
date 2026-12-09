@@ -17,6 +17,7 @@ import (
 
 	"github.com/Mag1cFall/Antigravity2API/internal/antigravity"
 	"github.com/Mag1cFall/Antigravity2API/internal/balancer"
+	"github.com/Mag1cFall/Antigravity2API/internal/config"
 	"github.com/Mag1cFall/Antigravity2API/internal/prompt"
 	"github.com/Mag1cFall/Antigravity2API/internal/requestdb"
 	"github.com/Mag1cFall/Antigravity2API/internal/tokencount"
@@ -37,10 +38,8 @@ const (
 	licenseCooldown = time.Hour
 	// maxRetryWait 为 429 限速的恢复时间不超过该时长时，在请求内等到恢复时间后再次使用该账户
 	maxRetryWait = 5 * time.Second
-	// regenerations 为客户端尚未收到正文、函数调用与媒体时重新生成的次数上限
+	// regenerations 为客户端尚未收到内容时重新生成的次数上限
 	regenerations = 3
-	// resumes 为客户端已收到正文后流中断时以已转发正文续写的次数上限
-	resumes = 3
 )
 
 // tierSuffixes 为目录中同族模型 ID 的档位后缀
@@ -159,7 +158,14 @@ func (s *Service) model(request antigravity.GenerateRequest) (antigravity.Catalo
 		record, _ := s.store.Account(request.AccountID)
 		return antigravity.CatalogModel{}, &Error{Status: http.StatusServiceUnavailable, Message: strings.TrimSpace(fmt.Sprintf("账户 %s 未就绪 %s", request.AccountID, reason)), States: []string{accountState(record.Enabled, reason, failed)}}
 	}
-	return s.resolve(request.Model, request.Config)
+	resolved, err := s.resolve(request.Model, request.Config)
+	if err != nil && wantsImage(request.Config) && request.Model == antigravity.DefaultImageModel {
+		var local *Error
+		if errors.As(err, &local) && local.Status == http.StatusNotFound {
+			return antigravity.CatalogModel{ID: antigravity.DefaultImageModel, ModelProvider: antigravity.ProviderGoogle, Kind: antigravity.KindImage}, nil
+		}
+	}
+	return resolved, err
 }
 
 // Generate 按模型、会话与账户池完成一次对话、图像、转写或 Tab 补全生成
@@ -172,8 +178,11 @@ func (s *Service) Generate(ctx context.Context, request antigravity.GenerateRequ
 		return nil, &Error{Status: http.StatusInternalServerError, Message: "系统提示模板: " + err.Error()}
 	}
 	s.configure(cfg)
-	model, err := s.model(request)
+	model, err := s.requestModel(ctx, request)
 	if err != nil {
+		return nil, err
+	}
+	if request, err = bound(cfg, request, model); err != nil {
 		return nil, err
 	}
 	if request.Suffix != "" && model.Kind != antigravity.KindTab {
@@ -189,7 +198,7 @@ func (s *Service) Generate(ctx context.Context, request antigravity.GenerateRequ
 		return s.generateMedia(ctx, request, model, composer.Tier())
 	}
 	id := identify(request)
-	session, err := s.conversations.begin(id)
+	session, err := s.conversations.beginWith(id, request.Cascade, request.Trajectory)
 	if err != nil {
 		return nil, err
 	}
@@ -210,6 +219,12 @@ func (s *Service) Generate(ctx context.Context, request antigravity.GenerateRequ
 	reconnect, reconnected := "", false
 	var last error
 	attempts := 0
+	budget := newSwitchBudget(cfg)
+	exhausted := budget.spend
+	firstEventTimeout, _ := config.ParseSeconds("FIRST_EVENT_TIMEOUT", cfg.FirstEventTimeout)
+	if request.Background {
+		firstEventTimeout = 0
+	}
 	turns := make(map[string]*antigravity.SessionTurn)
 	// begin 以租约账户的设备档案与上游会话标识组装信封并在后台发出生成请求
 	// 每个账户只在首次尝试前发出伴随请求与会话事件；备用请求不改写账本账户字段
@@ -224,7 +239,7 @@ func (s *Service) Generate(ctx context.Context, request antigravity.GenerateRequ
 		switch {
 		case turn != nil:
 		case session.New || joined:
-			anchor = current.client.StartTrajectory(deadline, upstream.Trajectory, request.Contents)
+			anchor = current.client.StartTrajectory(deadline, upstream.Trajectory)
 		default:
 			anchor = current.client.LoadMarketplace(deadline)
 		}
@@ -250,10 +265,11 @@ func (s *Service) Generate(ctx context.Context, request antigravity.GenerateRequ
 		if err != nil {
 			return nil, &Error{Status: http.StatusBadRequest, Message: err.Error()}
 		}
-		stream := &upstreamStream{lease: lease, current: current, out: out, turn: turn, hedge: hedge, bytes: size, cascade: upstream.Cascade, step: conversation.Step, requestType: envelope.RequestType}
+		stream := &upstreamStream{lease: lease, current: current, out: out, turn: turn, hedge: hedge, bytes: size, cascade: upstream.Cascade, step: conversation.Step, requestType: envelope.RequestType, timeout: firstEventTimeout}
 		if !hedge {
 			stream.applyTrace(trace)
 		}
+		s.touchUsed(lease.ID)
 		return send(deadline, trace, stream, envelope), nil
 	}
 	// settle 把失败的尝试写入账本、归还槽位并按失败原因处理账户，返回是否换账户重试
@@ -264,26 +280,23 @@ func (s *Service) Generate(ctx context.Context, request antigravity.GenerateRequ
 	}
 	hedged := false
 	// open 选取账户发出生成请求并等待首个上游事件，必要时发起备用请求并返回胜出方
-	// 支持重新生成（broken）、以已转发正文续写（resumed）与连接错误账户再试，规则见 docs/development.md“失败与换号”
-	open := func(broken error, again string, resumed *output) (*upstreamStream, error) {
-		avoid := again != "" && interrupted(broken)
+	// 支持重新生成（broken）与连接错误账户再试，规则见 docs/development.md“失败与换号”
+	open := func(broken error, again string) (*upstreamStream, error) {
+		// stay 为换号已达上限时这次重新生成只取原账户；moved 为重新生成的原账户，首次取到其他账户时计入换号上限
+		stay := again != "" && budget.used >= budget.limit
+		moved := again
+		avoid := again != "" && interrupted(broken) && !stay
 		if again != "" && !avoid {
 			delete(tried, again)
 			attempts--
 		}
 		if broken != nil {
-			if attempts >= maxAccounts || deadline.Err() != nil {
+			if attempts >= maxAccounts || deadline.Err() != nil || again == "" && exhausted(broken) {
 				return nil, deadline.failure(broken)
 			}
 			last = broken
-			if resumed != nil {
-				continued := original
-				continued.Contents = append(slices.Clone(original.Contents), antigravity.Content{Role: antigravity.RoleAssistant, Parts: []antigravity.Part{{Text: resumed.answerText()}}})
-				request, _, _ = prepare(continued, model, signed)
-				out = resumed
-			} else {
-				_, out, _ = prepare(original, model, signed)
-			}
+			budget.failed(again)
+			_, out, _ = prepare(original, model, signed)
 		}
 		for {
 			attempts++
@@ -293,7 +306,12 @@ func (s *Service) Generate(ctx context.Context, request antigravity.GenerateRequ
 				cancel()
 				acquire = idle
 			}
-			lease, err := s.pool.Acquire(acquire, model.ID, session.Cascade, skip(request, tried, s.store.Enabled), s.lowerTier(model))
+			skipped := skip(request, tried, s.store.Enabled)
+			if stay {
+				others := skipped
+				skipped = func(id string) bool { return id != again || others(id) }
+			}
+			lease, err := s.pool.Acquire(acquire, model.ID, session.Cascade, skipped, s.lowerTier(model))
 			if err != nil && avoid && deadline.Err() == nil {
 				avoid = false
 				delete(tried, again)
@@ -313,7 +331,19 @@ func (s *Service) Generate(ctx context.Context, request antigravity.GenerateRequ
 				}
 				return nil, deadline.failure(err)
 			}
+			if wait := budget.due(lease.ID); wait > 0 {
+				lease.Release()
+				if err := sleep(deadline, wait); err != nil {
+					return nil, deadline.failure(cmp.Or(last, err))
+				}
+				attempts--
+				continue
+			}
 			tried[lease.ID] = true
+			if moved != "" && lease.ID != moved {
+				budget.used++
+			}
+			stay, moved = false, ""
 			current := s.account(lease.ID)
 			if current == nil {
 				lease.Release()
@@ -325,10 +355,9 @@ func (s *Service) Generate(ctx context.Context, request antigravity.GenerateRequ
 				return nil, err
 			}
 			var plan *hedgePlan
-			if delay, ok := s.hedgeDelay(cfg, original, lease.Model, stream.bytes); ok && !hedged && resumed == nil {
-				primary := lease.ID
+			if delay, ok := s.hedgeDelay(cfg, original, lease.Model, stream.bytes); ok && !hedged {
 				plan = &hedgePlan{delay: delay, start: func() *upstreamStream {
-					backup := s.hedgeLease(request, primary, tried, model)
+					backup := s.hedgeLease(request, tried, model)
 					if backup == nil {
 						return nil
 					}
@@ -362,18 +391,22 @@ func (s *Service) Generate(ctx context.Context, request antigravity.GenerateRequ
 			if switched && connectionFailure(err) {
 				reconnect = stream.lease.ID
 			}
-			if !switched || attempts >= accountLimit(err) || deadline.Err() != nil {
+			if !switched || attempts >= accountLimit(err) || deadline.Err() != nil || exhausted(err) {
 				return nil, deadline.failure(err)
 			}
 			if last == nil || !unauthorized(err) {
 				last = err
 			}
+			budget.failed(stream.lease.ID)
 		}
 	}
-	stream, err := open(nil, "", nil)
+	stream, err := open(nil, "")
 	if err != nil {
 		deadline.stop()
 		return nil, err
+	}
+	if stream.turn != nil && stream.turn.New {
+		stream.current.client.StartTitle(ctx, stream.cascade, request.Contents)
 	}
 	return s.relay(ctx, deadline, stream, open, request, id, session.Cascade, composer.Tier()), nil
 }
@@ -400,6 +433,8 @@ type upstreamStream struct {
 	step        int
 	requestType string
 	standby     *upstreamStream
+	// timeout 是 FIRST_EVENT_TIMEOUT 限定的首个上游事件等待上限，0 为不限制
+	timeout time.Duration
 }
 
 // applyTrace 把本次尝试的上游模型、会话 ID、步序与账户写入请求账本
@@ -422,10 +457,23 @@ func (stream *upstreamStream) record(err error, final antigravity.Event) request
 
 // send 在后台向上游发出生成请求并等待首个上游事件，401 时把这次尝试写入账本、让 token 过期后重发一次；done 关闭后 events、exchange、started、first、firstAt 与 err 可读，events 从首个事件开始
 func send(deadline context.Context, trace *requestdb.Trace, stream *upstreamStream, envelope antigravity.Envelope) *upstreamStream {
-	ctx, cancel := context.WithCancel(deadline)
-	stream.cancel, stream.done, stream.begun = cancel, make(chan struct{}), time.Now()
+	ctx, cancel := context.WithCancelCause(deadline)
+	stream.cancel, stream.done, stream.begun = func() { cancel(context.Canceled) }, make(chan struct{}), time.Now()
+	late := &firstEventTimeoutError{timeout: stream.timeout}
+	// expired 停止首个事件计时，返回计时是否已到期
+	expired := func() bool { return false }
+	if stream.timeout > 0 {
+		timer := time.AfterFunc(stream.timeout, func() { cancel(late) })
+		expired = func() bool { return !timer.Stop() }
+	}
 	go func() {
 		defer close(stream.done)
+		defer expired()
+		defer func() {
+			if stream.events == nil && context.Cause(ctx) == late {
+				stream.err = late
+			}
+		}()
 		stream.started = stream.begun
 		upstream, exchange, err := stream.current.client.StreamGenerateContent(ctx, envelope)
 		if status(err) == http.StatusUnauthorized {
@@ -440,6 +488,11 @@ func send(deadline context.Context, trace *requestdb.Trace, stream *upstreamStre
 			return
 		}
 		first, ok := <-upstream
+		if expired() {
+			for range upstream {
+			}
+			return
+		}
 		stream.first, stream.firstAt = first, time.Now()
 		events := make(chan antigravity.Event)
 		stream.events = events
@@ -501,6 +554,7 @@ func attempt(account string, exchange *antigravity.Exchange, started time.Time, 
 	record := requestdb.Attempt{Account: account, Status: http.StatusOK, TraceID: final.TraceID, ResponseID: final.ResponseID, DurationMS: time.Since(started).Milliseconds()}
 	if exchange != nil {
 		record.URL, record.Request, record.Response = exchange.URL, exchange.Request, exchange.Response
+		record.RequestSize, record.ResponseSize = exchange.RequestSize, exchange.ResponseSize
 	}
 	var upstream *antigravity.UpstreamError
 	switch {
@@ -526,6 +580,11 @@ func (s *Service) fail(ctx context.Context, current *account, model antigravity.
 	var call *callError
 	if errors.As(err, &policy) || errors.As(err, &feedback) || errors.As(err, &abnormal) || errors.As(err, &local) || errors.As(err, &call) {
 		return false
+	}
+	var late *firstEventTimeoutError
+	if errors.As(err, &late) {
+		slog.WarnContext(ctx, "上游没有按时返回首个事件，换账户重试 | 等待="+late.timeout.String()+" | 模型="+model.ID, "source", current.id)
+		return true
 	}
 	var upstream *antigravity.UpstreamError
 	var restricted *antigravity.AccountRestrictedError
@@ -559,8 +618,9 @@ func (s *Service) fail(ctx context.Context, current *account, model antigravity.
 	case s.forbid(ctx, current.id, upstream):
 		return !violated(upstream)
 	case unlicensed(upstream), upstream.Status == http.StatusBadRequest && (strings.Contains(strings.ToLower(message), "thinking level is unsupported") || strings.Contains(strings.ToLower(message), "user location is not supported")):
+		s.pool.Hold(current.id, model.ID, now.Add(licenseCooldown))
 		limit(model.ID, now.Add(licenseCooldown))
-	case quotaExhausted(reason):
+	case quotaExhausted(reason) || upstream.QuotaWindow() == fiveHourWindow || reason == "RATE_LIMIT_EXCEEDED" && upstream.RetryAt(now).Sub(now) > quotaWindowMin:
 		until := upstream.RetryAt(now)
 		if reset, err := time.Parse(time.RFC3339, model.QuotaInfo.ResetTime); until.IsZero() && err == nil {
 			until = reset
@@ -568,7 +628,7 @@ func (s *Service) fail(ctx context.Context, current *account, model antigravity.
 		until = cmp.Or(until, now.Add(shortCooldown))
 		group := s.pool.Group(current.id, model)
 		scope := model.ID
-		if reason == "INSUFFICIENT_G1_CREDITS_BALANCE" {
+		if reason == "INSUFFICIENT_G1_CREDITS_BALANCE" || reason == "PREPAID_BALANCE_EXHAUSTED" {
 			scope = group
 		}
 		limit(scope, until)
@@ -587,6 +647,8 @@ func (s *Service) fail(ctx context.Context, current *account, model antigravity.
 		}()
 	case reason == "MODEL_CAPACITY_EXHAUSTED":
 		slog.WarnContext(ctx, "模型容量不足，换账户重试 | 模型="+model.ID, "source", current.id)
+	case upstream.Status == http.StatusBadRequest && strings.Contains(message, "incomplete envelope: unexpected EOF"):
+		slog.WarnContext(ctx, "上游没有收到完整请求，换账户重试 | 模型="+model.ID, "source", current.id)
 	case upstream.ContentRejected():
 		slog.WarnContext(ctx, fmt.Sprintf("上游拒绝请求内容，不冷却账户 | 原因=%d %s %s | 系统提示档位=%s", upstream.Status, state, message, tier), "source", current.id)
 		return false
@@ -644,15 +706,25 @@ func accountLimit(err error) int {
 	return maxAccounts
 }
 
-// quotaExhausted 判断 ErrorInfo reason 是否为额度耗尽：额度用尽，或开启 AI 积分超额使用后额度与积分都已用尽
+// quotaExhausted 判断 ErrorInfo reason 是否为额度耗尽：额度用尽、开启 AI 积分超额使用后额度与积分都已用尽、预付余额用尽或没有开启超额使用
 func quotaExhausted(reason string) bool {
-	return reason == "QUOTA_EXHAUSTED" || reason == "INSUFFICIENT_G1_CREDITS_BALANCE"
+	switch reason {
+	case "QUOTA_EXHAUSTED", "INSUFFICIENT_G1_CREDITS_BALANCE", "PREPAID_BALANCE_EXHAUSTED", "OVERAGE_NOT_ENABLED":
+		return true
+	}
+	return false
 }
 
-// disable 把账户写为停用并移出调度，记下原因
+// fiveHourWindow 为 5 小时额度用完的 429 在 ErrorInfo metadata 中的 quotaWindow 取值，同官方 2.39.0 客户端的 isFiveHourLimit 判定
+const fiveHourWindow = "5h"
+
+// quotaWindowMin 为 RATE_LIMIT_EXCEEDED 按额度窗口（如 5 小时额度）处理的最短恢复时长，同官方客户端的 240 秒
+const quotaWindowMin = 240 * time.Second
+
+// disable 把账户写为停用并移出调度，原因写进账户记录，重启后仍显示
 func (s *Service) disable(id, reason string) {
 	if record, ok := s.store.Account(id); ok {
-		record.Enabled = false
+		record.Enabled, record.DisabledReason = false, reason
 		if err := s.store.Save(&record); err != nil {
 			reason += "；写回账户失败：" + err.Error()
 		}
@@ -677,18 +749,21 @@ func (s *Service) forbid(ctx context.Context, id string, upstream *antigravity.U
 		s.mu.Unlock()
 	case violated(upstream):
 		slog.ErrorContext(ctx, "账户违反服务条款，已停用", "source", id)
-		s.disable(id, "违反服务条款已停用："+string(upstream.Body))
+		s.disable(id, "违反服务条款已停用："+upstream.Error())
 	default:
 		return false
 	}
 	return true
 }
 
-// violated 判断 403 是否为违反服务条款：TOS_VIOLATION 或消息含 terms of service（空白序列按一个空格比较）
+// violated 判断 403 是否为违反服务条款：reason 为 tosViolations 之一或消息含 terms of service（空白序列按一个空格比较）
 func violated(upstream *antigravity.UpstreamError) bool {
 	_, message := upstream.Message()
-	return upstream.Status == http.StatusForbidden && (upstream.Reason() == "TOS_VIOLATION" || strings.Contains(strings.Join(strings.Fields(strings.ToLower(message)), " "), "terms of service"))
+	return upstream.Status == http.StatusForbidden && (slices.Contains(tosViolations, upstream.Reason()) || strings.Contains(strings.Join(strings.Fields(strings.ToLower(message)), " "), "terms of service"))
 }
+
+// tosViolations 为上游判定账户违反服务条款的 ErrorInfo reason，后两种为官方 2.38.0 起要求联系支持的封禁
+var tosViolations = []string{"TOS_VIOLATION", "TOS_VIOLATION_CONTACT_SUPPORT", "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"}
 
 // CountTokens 以与生成相同的模型、会话与系统提示估算请求的输入 token 数
 // Gemini 与 Claude 族命中同会话前缀时复用上次上游用量并只估算新增 contents，GPT-OSS 族计整封请求
@@ -698,7 +773,7 @@ func (s *Service) CountTokens(ctx context.Context, request antigravity.GenerateR
 	if err != nil {
 		return 0, &Error{Status: http.StatusInternalServerError, Message: "系统提示模板: " + err.Error()}
 	}
-	model, err := s.model(request)
+	model, err := s.requestModel(ctx, request)
 	if err != nil {
 		return 0, err
 	}
@@ -715,7 +790,7 @@ func (s *Service) CountTokens(ctx context.Context, request antigravity.GenerateR
 	for len(times) < len(request.Contents) {
 		times = append(times, time.Now().Unix())
 	}
-	device, plugins, experiments := s.countProfile(ctx, request.AccountID)
+	device, plugins, experiments := s.countProfile(ctx, request)
 	composed, err := composer.Compose(request, model, session.Cascade, localTimes(times, device), device, plugins, experiments)
 	if err != nil {
 		return 0, &Error{Status: http.StatusInternalServerError, Message: "系统提示模板: " + err.Error()}
@@ -731,10 +806,11 @@ func (s *Service) CountTokens(ctx context.Context, request antigravity.GenerateR
 	return tokencount.Prompt(model.ModelProvider, envelope.Request), nil
 }
 
-// countProfile 返回计数时组装系统提示所用的设备档案、推荐插件段的货架正文与布尔实验开关：取指定账户的，否则取最早添加的就绪账户的；账户还没有保存过插件市场目录时先等第一次目录读取结束
-func (s *Service) countProfile(ctx context.Context, id string) (antigravity.Device, string, map[string]bool) {
+// countProfile 返回计数时组装系统提示所用的设备档案、推荐插件段的货架正文与布尔实验开关：取请求能使用的账户中（指定账户，或 API key 绑定的账户）最早添加的就绪账户的；账户还没有保存过插件市场目录时先等第一次目录读取结束
+func (s *Service) countProfile(ctx context.Context, request antigravity.GenerateRequest) (antigravity.Device, string, map[string]bool) {
+	excluded := skip(request, nil, s.store.Enabled)
 	for _, record := range s.store.Accounts() {
-		if current := s.account(record.ID); current != nil && (id == "" || id == record.ID) {
+		if current := s.account(record.ID); current != nil && !excluded(record.ID) {
 			current.client.AwaitCatalog(ctx)
 			return current.device, current.client.Plugins(), current.client.Experiments()
 		}
@@ -759,9 +835,9 @@ func skip(request antigravity.GenerateRequest, tried map[string]bool, enabled fu
 	}
 }
 
-// relay 转发上游尝试的事件，按阶段处理备用接管、重新生成、断流续写与会话写回
-// 重新生成、续写次数上限、函数调用暂存与异常结束规则见 docs/development.md“失败与换号”
-func (s *Service) relay(ctx context.Context, deadline *watchdog, stream *upstreamStream, open func(error, string, *output) (*upstreamStream, error), request antigravity.GenerateRequest, id identity, cascade string, tier prompt.Tier) <-chan antigravity.Event {
+// relay 转发上游尝试的事件，按阶段处理备用接管、重新生成与会话写回
+// 重新生成次数上限、函数调用暂存与异常结束规则见 docs/development.md“失败与换号”
+func (s *Service) relay(ctx context.Context, deadline *watchdog, stream *upstreamStream, open func(error, string) (*upstreamStream, error), request antigravity.GenerateRequest, id identity, cascade string, tier prompt.Tier) <-chan antigravity.Event {
 	events := make(chan antigravity.Event)
 	// send 把事件交给客户端，首个正文、媒体或函数调用记入账本的首次输出时刻
 	send := func(event antigravity.Event) {
@@ -772,16 +848,16 @@ func (s *Service) relay(ctx context.Context, deadline *watchdog, stream *upstrea
 	}
 	go func() {
 		defer deadline.stop()
-		regenerated, resumed, continuing := 0, 0, false
-		var carried *antigravity.Usage
+		regenerated := 0
 		for {
 			var held []antigravity.Event
-			delivered, committed, calling := continuing, continuing, false
-			continuing = false
+			// shown 表示流式客户端已收到正文、媒体或不能撤回的思考，此后出错不再重新生成
+			delivered, committed, calling, shown := false, false, false, false
 			emit := func(event antigravity.Event) {
 				calling = calling || event.Kind == antigravity.EventToolCall
 				committed = committed || content(event)
-				if stream.standby != nil && (committed || calling) {
+				shown = shown || !request.Unary && (content(event) || request.FixedThinking && event.Kind == antigravity.EventReasoning && event.Text != "")
+				if stream.standby != nil && (committed || calling || shown) {
 					supersede(ctx, stream.standby, "另一方已开始输出内容")
 					stream.standby = nil
 					s.hedges.Add(-1)
@@ -798,45 +874,21 @@ func (s *Service) relay(ctx context.Context, deadline *watchdog, stream *upstrea
 				send(event)
 			}
 			reported, final, err := forward(stream.events, emit, stream.out, deadline, stream.cancel)
-			sent := committed && !request.Unary
-			retry := regenerable(ctx, err, final, sent, committed || calling)
+			retry := regenerable(ctx, err, final, shown, committed || calling)
 			regenerate := retry != nil && open != nil && regenerated < regenerations
 			abnormal := err == nil && !calling && !request.KeepAbnormalFinish && abnormalFinish(final.FinishReason)
-			resume := sent && !calling && (interrupted(err) || abnormal) && open != nil && resumed < resumes && ctx.Err() == nil
-			if abnormal && open != nil && !regenerate && !resume {
-				err = &antigravity.AbnormalFinishError{Reason: final.FinishReason, Message: final.FinishMessage, Usage: reported}
+			empty := err == nil && !calling && !committed && !request.KeepAbnormalFinish && final.Kind == antigravity.EventFinish && final.Err == nil && strings.EqualFold(final.FinishReason, "STOP")
+			if (abnormal || empty) && open != nil && !regenerate {
+				message := final.FinishMessage
+				if empty {
+					message = fmt.Sprintf("重新生成 %d 次后仍没有内容", regenerated)
+				}
+				err = &antigravity.AbnormalFinishError{Reason: final.FinishReason, Message: message, Usage: reported}
 				for index, event := range held {
 					if event.Kind == antigravity.EventFinish {
 						held[index] = antigravity.Event{Kind: antigravity.EventError, Err: err}
 					}
 				}
-			}
-			if resume {
-				resumed++
-				previous := cmp.Or(reported, carried)
-				cause := err
-				if err == nil {
-					cause = &antigravity.AbnormalFinishError{Reason: final.FinishReason, Message: final.FinishMessage, Usage: reported}
-				} else if status(err) == 0 {
-					s.fail(ctx, stream.current, stream.lease.Model, err, tier)
-				}
-				stream.lease.Release()
-				record := stream.record(err, final)
-				stream.out.done = false
-				next, failure := open(cause, stream.lease.ID, stream.out)
-				if failure != nil {
-					record.Usage = previous
-					requestdb.TraceFrom(ctx).AddAttempt(record)
-					deliver(ctx, events, antigravity.Event{Kind: antigravity.EventError, Err: failure})
-					close(events)
-					return
-				}
-				requestdb.TraceFrom(ctx).AddAttempt(record)
-				next.events = offsetUsage(next.events, previous)
-				carried = previous
-				slog.WarnContext(ctx, fmt.Sprintf("上游在正文之后中断或异常结束，以已转发的正文续写 | 第 %d 次 | 原因=%v", resumed, cause), "source", next.lease.ID)
-				stream, continuing = next, true
-				continue
 			}
 			if standby := stream.standby; standby != nil {
 				stream.standby = nil
@@ -878,7 +930,7 @@ func (s *Service) relay(ctx context.Context, deadline *watchdog, stream *upstrea
 					s.fail(ctx, stream.current, stream.lease.Model, err, tier)
 				}
 				stream.lease.Release()
-				next, err := open(retry, stream.lease.ID, nil)
+				next, err := open(retry, stream.lease.ID)
 				if err != nil {
 					deliver(ctx, events, antigravity.Event{Kind: antigravity.EventError, Err: err})
 					close(events)
@@ -896,7 +948,7 @@ func (s *Service) relay(ctx context.Context, deadline *watchdog, stream *upstrea
 			}
 			if switched && open != nil && !delivered && ctx.Err() == nil {
 				stream.lease.Release()
-				next, err := open(err, "", nil)
+				next, err := open(err, "")
 				if err != nil {
 					deliver(ctx, events, antigravity.Event{Kind: antigravity.EventError, Err: err})
 					close(events)
@@ -905,9 +957,6 @@ func (s *Service) relay(ctx context.Context, deadline *watchdog, stream *upstrea
 				slog.WarnContext(ctx, "上游流在客户端收到事件前中断，换账户重新生成", "source", next.lease.ID)
 				stream = next
 				continue
-			}
-			if reported == nil && carried != nil {
-				send(antigravity.Event{Kind: antigravity.EventUsage, Usage: carried})
 			}
 			for _, event := range held {
 				send(event)
@@ -935,31 +984,6 @@ func (s *Service) relay(ctx context.Context, deadline *watchdog, stream *upstrea
 	return events
 }
 
-// offsetUsage 返回把 previous 加到每个事件用量上的事件通道，PromptTokens 取 previous 的第一跳输入；previous 为 nil 时原样返回 events
-func offsetUsage(events <-chan antigravity.Event, previous *antigravity.Usage) <-chan antigravity.Event {
-	if previous == nil {
-		return events
-	}
-	shifted := make(chan antigravity.Event)
-	go func() {
-		defer close(shifted)
-		for event := range events {
-			if event.Usage != nil {
-				usage := *event.Usage
-				usage.InputTokens += previous.InputTokens
-				usage.CachedTokens += previous.CachedTokens
-				usage.OutputTokens += previous.OutputTokens
-				usage.ReasoningTokens += previous.ReasoningTokens
-				usage.TotalTokens += previous.TotalTokens
-				usage.PromptTokens = cmp.Or(previous.PromptTokens, previous.InputTokens)
-				event.Usage = &usage
-			}
-			shifted <- event
-		}
-	}()
-	return shifted
-}
-
 // abnormalFinish 判断结束原因是否为格式错误的函数调用、意外的工具调用或格式错误的回复
 func abnormalFinish(reason string) bool {
 	switch strings.ToUpper(reason) {
@@ -980,7 +1004,7 @@ func content(event antigravity.Event) bool {
 	return false
 }
 
-// regenerable 返回客户端尚未收到正文与媒体时可从头重新生成的原因，不可重试时返回 nil
+// regenerable 返回客户端尚未收到内容时可从头重新生成的原因，不可重试时返回 nil
 // 覆盖可重试流错误、函数调用后断流、异常结束与无内容的 STOP
 func regenerable(ctx context.Context, err error, final antigravity.Event, sent, produced bool) error {
 	if sent || ctx.Err() != nil {
@@ -1057,10 +1081,10 @@ func forward(upstream <-chan antigravity.Event, emit func(antigravity.Event), ou
 	for event := range upstream {
 		deadline.touch()
 		count++
-		final = event
 		if truncated {
 			continue
 		}
+		final = event
 		if count == 1 && event.Kind == antigravity.EventText && (strings.Contains(event.Text, retiredText) || strings.HasPrefix(event.Text, unsupportedText)) || len(held) != 0 && event.Kind == antigravity.EventUsage {
 			held = append(held, event)
 			continue
@@ -1115,8 +1139,9 @@ func forward(upstream <-chan antigravity.Event, emit func(antigravity.Event), ou
 				reported.TotalTokens = reported.InputTokens + reported.OutputTokens + reported.ReasoningTokens
 			}
 			usage = &reported
+			final = antigravity.Event{Kind: antigravity.EventFinish, FinishReason: "MAX_TOKENS", ProviderModel: event.ProviderModel, TraceID: event.TraceID, ResponseID: event.ResponseID}
 			send(antigravity.Event{Kind: antigravity.EventUsage, Usage: usage})
-			send(antigravity.Event{Kind: antigravity.EventFinish, FinishReason: "MAX_TOKENS"})
+			send(final)
 			continue
 		}
 		local = counted
@@ -1213,4 +1238,76 @@ func sessionReply(out *output, final antigravity.Event) antigravity.SessionReply
 		}
 	}
 	return reply
+}
+
+// switchBudget 记下一个请求换账户的次数与上一次失败
+// used 与 limit 为额度与认证以外的失败（MAX_ACCOUNT_SWITCHES），quota 与 quotaLimit 为额度失败（MAX_QUOTA_SWITCHES，quotaLimited 为假时不限）；interval 为 ACCOUNT_SWITCH_INTERVAL
+type switchBudget struct {
+	used, limit       int
+	quota, quotaLimit int
+	quotaLimited      bool
+	interval          time.Duration
+	failedAt          time.Time
+	failedID          string
+}
+
+// newSwitchBudget 按实时配置返回一个请求的换号计数
+func newSwitchBudget(cfg *config.Config) *switchBudget {
+	quotaLimit, quotaLimited, _ := config.ParseMaxQuotaSwitches(cfg.MaxQuotaSwitches)
+	interval, _ := config.ParseSeconds("ACCOUNT_SWITCH_INTERVAL", cfg.AccountSwitchInterval)
+	return &switchBudget{limit: cfg.MaxAccountSwitches, quotaLimit: quotaLimit, quotaLimited: quotaLimited, interval: interval}
+}
+
+// spend 记下一次换号并返回是否已超过上限：额度失败（429）计入 MAX_QUOTA_SWITCHES，认证失败不计入，其余计入 MAX_ACCOUNT_SWITCHES
+func (b *switchBudget) spend(err error) bool {
+	if unauthorized(err) {
+		return false
+	}
+	if status(err) == http.StatusTooManyRequests {
+		b.quota++
+		return b.quotaLimited && b.quota > b.quotaLimit
+	}
+	b.used++
+	return b.used > b.limit
+}
+
+// failed 记下账户 id 的尝试在此刻失败，id 为空表示不知道失败的账户
+func (b *switchBudget) failed(id string) {
+	b.failedAt, b.failedID = time.Now(), id
+}
+
+// due 返回换到另一个账户 id 前还需等待的 ACCOUNT_SWITCH_INTERVAL 余量，从上一次失败起计时；回到失败的账户时为 0
+// 调用方先归还已取得的租约再等待，等待期间不占该账户的槽位
+func (b *switchBudget) due(id string) time.Duration {
+	if b.interval <= 0 || b.failedAt.IsZero() || id == b.failedID {
+		return 0
+	}
+	return max(0, time.Until(b.failedAt.Add(b.interval)))
+}
+
+// sleep 等待 d，ctx 先结束时返回其错误
+func sleep(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// firstEventTimeoutError 是单次尝试在 FIRST_EVENT_TIMEOUT 内没有收到首个上游事件的失败原因
+type firstEventTimeoutError struct {
+	timeout time.Duration
+}
+
+// Error 返回失败原因
+func (e *firstEventTimeoutError) Error() string {
+	return fmt.Sprintf("上游 %s 内没有返回首个事件，超过 FIRST_EVENT_TIMEOUT", e.timeout)
+}
+
+// HTTPStatus 返回 504
+func (e *firstEventTimeoutError) HTTPStatus() int {
+	return http.StatusGatewayTimeout
 }

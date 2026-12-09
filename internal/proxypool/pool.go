@@ -1,7 +1,10 @@
 package proxypool
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -22,13 +25,24 @@ type Pool struct {
 	bindings map[string]*proxyState
 }
 
-// proxyState 是代理池中一个代理的检测结果
+// proxyState 是代理池中一个代理的检测结果，区分端口不可达与协议层失败：
+// 端口探测只更新 portErr，协议层失败只由协议检测或真实请求成功清除
 type proxyState struct {
-	url     string
-	healthy bool
-	checked time.Time
-	latency time.Duration
-	err     string
+	url         string
+	portErr     string
+	protocolErr string
+	checked     time.Time
+	latency     time.Duration
+}
+
+// healthy 返回代理当前是否同时通过端口可达性与协议层状态
+func (s *proxyState) healthy() bool {
+	return s.portErr == "" && s.protocolErr == ""
+}
+
+// errText 返回代理当前的错误说明，协议层失败优先保留
+func (s *proxyState) errText() string {
+	return cmp.Or(s.protocolErr, s.portErr)
 }
 
 // Status 是代理池中一个代理的当前状态与绑定的账户
@@ -48,22 +62,33 @@ func New(urls []string) *Pool {
 	return pool
 }
 
-// SetProxies 替换代理列表，仍在列表中的代理保留检测结果与绑定，已删除代理上的账户改绑到账户最少的可用代理，再以最少的改绑使可用代理绑定的账户数相差不超过一个
-func (p *Pool) SetProxies(urls []string) {
+// SetProxies 替换代理列表，仍在列表中的代理保留检测结果与绑定，已删除代理上的账户改绑到账户最少的可用代理，再以最少的改绑使可用代理绑定的账户数相差不超过一个；返回代理列表是否发生变化
+func (p *Pool) SetProxies(urls []string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	prevURLs := make([]string, len(p.proxies))
 	previous := make(map[string]*proxyState, len(p.proxies))
-	for _, state := range p.proxies {
+	for i, state := range p.proxies {
+		prevURLs[i] = state.url
 		previous[state.url] = state
 	}
 	p.proxies = nil
 	for _, value := range urls {
 		state := previous[value]
 		if state == nil {
-			state = &proxyState{url: value, healthy: true}
+			state = &proxyState{url: value}
 		}
 		if !slices.Contains(p.proxies, state) {
 			p.proxies = append(p.proxies, state)
+		}
+	}
+	changed := len(p.proxies) != len(prevURLs)
+	if !changed {
+		for i, state := range p.proxies {
+			if state.url != prevURLs[i] {
+				changed = true
+				break
+			}
 		}
 	}
 	orphans := []string{}
@@ -81,6 +106,7 @@ func (p *Pool) SetProxies(urls []string) {
 		p.bindings[id] = p.leastBound(id)
 	}
 	p.rebalance()
+	return changed
 }
 
 // rebalance 每次把账户最多的可用代理上 ID 最大的账户改绑到账户最少的可用代理，直到两者相差不超过一个
@@ -88,7 +114,7 @@ func (p *Pool) rebalance() {
 	anyHealthy := p.anyHealthy()
 	accounts := make(map[*proxyState][]string, len(p.proxies))
 	for _, state := range p.proxies {
-		if !anyHealthy || state.healthy {
+		if !anyHealthy || state.healthy() {
 			accounts[state] = []string{}
 		}
 	}
@@ -130,7 +156,7 @@ func (p *Pool) Assign(accountID string) string {
 		delete(p.bindings, accountID)
 		return ""
 	}
-	if current := p.bindings[accountID]; current != nil && (current.healthy || !p.anyHealthy()) {
+	if current := p.bindings[accountID]; current != nil && (current.healthy() || !p.anyHealthy()) {
 		return current.url
 	}
 	best := p.leastBound(accountID)
@@ -141,7 +167,7 @@ func (p *Pool) Assign(accountID string) string {
 // anyHealthy 报告是否有可用代理
 func (p *Pool) anyHealthy() bool {
 	for _, state := range p.proxies {
-		if state.healthy {
+		if state.healthy() {
 			return true
 		}
 	}
@@ -159,7 +185,7 @@ func (p *Pool) leastBound(accountID string) *proxyState {
 	anyHealthy := p.anyHealthy()
 	var best *proxyState
 	for _, state := range p.proxies {
-		if anyHealthy && !state.healthy {
+		if anyHealthy && !state.healthy() {
 			continue
 		}
 		if best == nil || counts[state] < counts[best] {
@@ -176,10 +202,74 @@ func (p *Pool) Release(accountID string) {
 	delete(p.bindings, accountID)
 }
 
-// Check 以 probe 并行检测全部代理并更新状态
-func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (time.Duration, error)) {
+// portUnreachable 判断错误是否属于代理端口不可达（TCP 拨号或域名解析失败），其余认证、隧道或握手失败属于协议层失败
+func portUnreachable(err error) bool {
+	for {
+		var op *net.OpError
+		if !errors.As(err, &op) {
+			return false
+		}
+		if op.Op == "dial" {
+			return true
+		}
+		err = op.Err
+	}
+}
+
+// Report 记录一次真实上游请求经指定代理的传输层结果：成功清除全部失败，端口不可达记入端口状态，其余认证或隧道错误记入协议层状态
+func (p *Pool) Report(rawURL string, latency time.Duration, err error) {
+	if rawURL == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, state := range p.proxies {
+		if state.url != rawURL {
+			continue
+		}
+		state.checked = time.Now()
+		switch {
+		case err == nil:
+			state.portErr, state.protocolErr, state.latency = "", "", latency
+		case portUnreachable(err):
+			state.portErr, state.latency = err.Error(), 0
+		default:
+			state.portErr, state.protocolErr, state.latency = "", err.Error(), 0
+		}
+		return
+	}
+}
+
+// Check 并行检测全部代理：有协议层失败的代理以协议探测 verify 检测，成功时清除全部失败；其余代理以端口探测 probe 只更新端口不可达状态
+func (p *Pool) Check(ctx context.Context, probe, verify func(context.Context, string) (time.Duration, error)) {
+	p.check(ctx, probe, verify, false)
+}
+
+// Verify 以协议探测 verify 并行检测全部代理，探测成功时清除包括协议层在内的全部失败
+func (p *Pool) Verify(ctx context.Context, verify func(context.Context, string) (time.Duration, error)) {
+	p.check(ctx, verify, verify, true)
+}
+
+// Stale 报告是否有不可用代理距上次检测已过 after
+func (p *Pool) Stale(after time.Duration) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, state := range p.proxies {
+		if !state.healthy() && time.Since(state.checked) >= after {
+			return true
+		}
+	}
+	return false
+}
+
+// check 并行检测全部代理：all 为真或代理有协议层失败时以 verify 检测并更新协议层状态，其余以 probe 只更新端口不可达状态
+func (p *Pool) check(ctx context.Context, probe, verify func(context.Context, string) (time.Duration, error), all bool) {
 	p.mu.Lock()
 	targets := slices.Clone(p.proxies)
+	protocols := make([]bool, len(targets))
+	for index, state := range targets {
+		protocols[index] = all || state.protocolErr != ""
+	}
 	p.mu.Unlock()
 	type result struct {
 		latency time.Duration
@@ -191,7 +281,11 @@ func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (t
 		wait.Go(func() {
 			checkContext, cancel := context.WithTimeout(ctx, checkTimeout)
 			defer cancel()
-			latency, err := probe(checkContext, state.url)
+			run := probe
+			if protocols[index] {
+				run = verify
+			}
+			latency, err := run(checkContext, state.url)
 			results[index] = result{latency, err}
 		})
 	}
@@ -201,10 +295,21 @@ func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (t
 	defer p.mu.Unlock()
 	now := time.Now()
 	for index, state := range targets {
-		state.checked, state.latency, state.err = now, results[index].latency, ""
-		state.healthy = results[index].err == nil
-		if !state.healthy {
-			state.latency, state.err = 0, results[index].err.Error()
+		state.checked = now
+		err := results[index].err
+		switch {
+		case err == nil:
+			state.portErr = ""
+			if protocols[index] {
+				state.protocolErr = ""
+			}
+			if state.healthy() {
+				state.latency = results[index].latency
+			}
+		case protocols[index] && !portUnreachable(err):
+			state.portErr, state.protocolErr, state.latency = "", err.Error(), 0
+		default:
+			state.portErr, state.latency = err.Error(), 0
 		}
 	}
 }
@@ -222,8 +327,8 @@ func (p *Pool) Status() []Status {
 		ids := append([]string{}, accounts[state]...)
 		slices.Sort(ids)
 		result = append(result, Status{
-			URL: Redact(state.url), Healthy: state.healthy, CheckedAt: state.checked,
-			LatencyMS: state.latency.Milliseconds(), Error: state.err, Accounts: ids,
+			URL: Redact(state.url), Healthy: state.healthy(), CheckedAt: state.checked,
+			LatencyMS: state.latency.Milliseconds(), Error: state.errText(), Accounts: ids,
 		})
 	}
 	return result

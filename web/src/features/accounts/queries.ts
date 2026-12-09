@@ -18,6 +18,9 @@ export function loginKey(id: string | undefined) {
 // loginFailuresKey 保存本页面看到的进行中登录在后台失败或到期的结果，直到用户关掉提示或在对话框中看过
 export const loginFailuresKey = ['login-failures'] as const
 
+// loginCompletedKey 保存本页面看到的进行中登录在后台完成的结果，供任务行短暂停留后自动消失
+export const loginCompletedKey = ['login-completed'] as const
+
 // useAccounts 读取全部账户
 export function useAccounts() {
   return useQuery({

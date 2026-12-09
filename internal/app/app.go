@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Mag1cFall/Antigravity2API/internal/antigravity"
 	"github.com/Mag1cFall/Antigravity2API/internal/api"
 	"github.com/Mag1cFall/Antigravity2API/internal/auth"
 	"github.com/Mag1cFall/Antigravity2API/internal/config"
@@ -47,6 +49,8 @@ type Deps struct {
 	Restart func()
 	// Ready 在开始监听后以实际监听地址调用
 	Ready func(address string)
+	// Accounts 在账户列表变化时以 GET /api/accounts 中 accounts 数组的 JSON 调用，为 nil 时不调用
+	Accounts func(list []byte)
 }
 
 // shutdownTimeout 是退出时等待进行中请求的上限
@@ -94,6 +98,7 @@ func Serve(ctx context.Context, live *atomic.Pointer[config.Config], deps Deps) 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	boot := *live.Load()
+	antigravity.SetClientVersion(boot.ClientVersion)
 	s := &server{
 		ctx: ctx, live: live, boot: boot, deps: deps, ledger: deps.Ledger, events: newHub(), started: time.Now().UTC(),
 		auth: newAdminAuth(boot), refreshes: make(chan struct{}, 1),
@@ -105,6 +110,9 @@ func Serve(ctx context.Context, live *atomic.Pointer[config.Config], deps Deps) 
 	slog.SetDefault(slog.New(slog.NewMultiHandler(deps.Logger.Handler(), s.events.handler(deps.Logger.Leveler(), s.ledger))))
 	defer slog.SetDefault(previous)
 	s.updater.removeReplaced()
+	if deps.Host == "desktop" && runtime.GOOS == "windows" {
+		go removeLegacyWebviewData(boot.RuntimeDir)
+	}
 	for _, invalid := range boot.Invalid {
 		slog.Warn(fmt.Sprintf("配置项取值无效，按默认值运行 | 配置项=%s | 原因=%s", invalid.Key, invalid.Reason), "source", "service")
 	}
@@ -124,6 +132,9 @@ func Serve(ctx context.Context, live *atomic.Pointer[config.Config], deps Deps) 
 			s.reserved = boot.Listen
 			slog.Warn(fmt.Sprintf("监听端口被 Windows 保留，改用其后第一个可用端口 | 配置=%s | 地址=%s", boot.Listen, listener.Addr()), "source", "service")
 		}
+	}
+	if portInUse(err) {
+		return fmt.Errorf("端口 %s 已被其他程序占用：关闭占用它的程序，或在 .env 的 LISTEN 中换一个端口", boot.Listen)
 	}
 	if err != nil {
 		return fmt.Errorf("监听 %s: %w", boot.Listen, err)
@@ -173,6 +184,7 @@ func (s *server) routes() http.Handler {
 	}
 	public := s.recordPublic(api.NewHandler(recordingService{Service: s.deps.Service, server: s}, api.Options{
 		APIKeys: keys, FilesDir: filepath.Join(s.boot.RuntimeDir, "files"), FilesLimit: filesLimit, MediaDir: filepath.Join(s.boot.RuntimeDir, "media"), MediaLimit: mediaLimit, MediaLinks: media, WaitLaunch: s.deps.Service.WaitLaunch,
+		Proxy: func(r *http.Request) (*url.URL, error) { return s.live.Load().ProxyURL(r) },
 		ResponseModes: func() api.ResponseModes {
 			cfg := s.live.Load()
 			return api.ResponseModes{NonstreamKeepalive: cfg.NonstreamKeepalive, FakeStream: cfg.FakeStream}
@@ -189,7 +201,16 @@ func (s *server) routes() http.Handler {
 	if s.deps.UI != nil {
 		root.Handle("/", s.deps.UI)
 	}
-	return s.access(securityHeaders(root))
+	outside := http.NewServeMux()
+	outside.HandleFunc("GET /health", health)
+	outside.Handle("/", s.access(securityHeaders(root)))
+	return outside
+}
+
+// health 是不写访问日志的健康检查，返回 {"status":"ok"}
+func health(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(`{"status":"ok"}`))
 }
 
 // compressAdmin 以 gzip 压缩管理接口发给接受 gzip 的客户端的 JSON、CSV 与事件流响应
@@ -201,13 +222,35 @@ func compressAdmin(next http.Handler) http.Handler {
 	return wrap(next)
 }
 
-// access 为每个请求生成请求 ID 并经 X-Request-ID 回传，结束后写一行访问日志；静态资源成功只在 debug 级别记录
+// recordedKey 是标记本次 HTTP 请求是否已写入请求账本的 context 键
+type recordedKey struct{}
+
+// withRecorded 返回带请求入账标记的 context
+func withRecorded(ctx context.Context, flag *atomic.Bool) context.Context {
+	return context.WithValue(ctx, recordedKey{}, flag)
+}
+
+// markRecorded 标记当前 HTTP 请求已写入请求账本
+func markRecorded(ctx context.Context) {
+	if flag, ok := ctx.Value(recordedKey{}).(*atomic.Bool); ok {
+		flag.Store(true)
+	}
+}
+
+// isRecorded 返回当前 HTTP 请求是否已写入请求账本
+func isRecorded(ctx context.Context) bool {
+	flag, ok := ctx.Value(recordedKey{}).(*atomic.Bool)
+	return ok && flag.Load()
+}
+
+// access 为每个请求生成请求 ID 并经 X-Request-ID 回传，结束后写一行访问日志；静态资源与成功的管理接口只在 debug 级别记录
 func (s *server) access(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		id := "req_" + strings.ToLower(rand.Text())
 		w.Header().Set("X-Request-ID", id)
-		ctx := logging.WithRequestID(r.Context(), id)
+		recorded := &atomic.Bool{}
+		ctx := withRecorded(logging.WithRequestID(r.Context(), id), recorded)
 		writer := &recordWriter{ResponseWriter: w}
 		next.ServeHTTP(writer, r.WithContext(ctx))
 		status, latency, ip := cmp.Or(writer.status, http.StatusOK), time.Since(started), clientIP(r)
@@ -217,7 +260,7 @@ func (s *server) access(next http.Handler) http.Handler {
 			level = slog.LevelError
 		case status >= http.StatusBadRequest:
 			level = slog.LevelWarn
-		case !strings.HasPrefix(r.URL.Path, "/api/") && !strings.HasPrefix(r.URL.Path, "/v1"):
+		case !strings.HasPrefix(r.URL.Path, "/v1") && !strings.HasPrefix(r.URL.Path, "/ws/") && !strings.HasPrefix(r.URL.Path, "/upload/"):
 			level = slog.LevelDebug
 		}
 		slog.Log(ctx, level, fmt.Sprintf("%d | %s | %s | %s %s", status, latency.Round(time.Millisecond), ip, r.Method, r.URL.Path),
@@ -271,7 +314,7 @@ func (s *server) refresh(ctx context.Context) {
 	slog.Info(fmt.Sprintf("账户池刷新完成 | 耗时=%s", time.Since(started).Round(time.Millisecond)), "source", "service")
 }
 
-// quotaWorker 按实时配置的 QUOTA_REFRESH_INTERVAL 在周期内将全部账户的定时额度刷新均匀错峰，每次仅刷新最久未刷新的 1 个账户；每满一个周期执行一次异常账户重试与周额度唤醒，启动约 1 分钟后开始首次刷新，间隔为 0 时不读取
+// quotaWorker 按实时配置的 QUOTA_REFRESH_INTERVAL 在周期内按账户均匀错峰读取有活动或冷却已到期的启用账户的额度，跳过停用、待验证、缺少许可、invalid_grant 与空闲账户；每满一个周期执行一次异常账户重试与周额度唤醒，启动 60 秒后首次检查，间隔为 0 时不读取
 func (s *server) quotaWorker() {
 	timer := time.NewTimer(time.Minute)
 	defer timer.Stop()
@@ -282,45 +325,50 @@ func (s *server) quotaWorker() {
 		case <-s.ctx.Done():
 			return
 		}
-		interval := s.live.Load().QuotaRefreshInterval
-		accounts := s.accountIDs()
-		now := time.Now()
-		id, wait := scheduler.next(now, interval, accounts)
-		if id != "" {
-			s.readAccountQuota(s.ctx, id)
-			scheduler.markRefreshed(id, time.Now())
+		for {
+			interval := s.live.Load().QuotaRefreshInterval
+			accounts := s.deps.Service.ScheduledQuotaAccounts()
+			id, wait := scheduler.next(time.Now(), interval, accounts)
+			if id == "" {
+				if wait <= 0 {
+					wait = time.Second
+				}
+				timer.Reset(wait)
+				break
+			}
+			polled := s.readAccountQuota(s.ctx, id)
+			if polled {
+				scheduler.markRefreshed(id, time.Now())
+			} else {
+				scheduler.markSkipped(id, time.Now())
+			}
 			if scheduler.shouldHousekeep(time.Now(), interval, accounts) {
 				s.retryAccounts(s.ctx)
 				s.deps.Service.Warmup(s.ctx)
 			}
-			_, wait = scheduler.next(time.Now(), s.live.Load().QuotaRefreshInterval, s.accountIDs())
+			if polled || s.ctx.Err() != nil {
+				_, wait = scheduler.next(time.Now(), s.live.Load().QuotaRefreshInterval, s.deps.Service.ScheduledQuotaAccounts())
+				if wait <= 0 {
+					wait = time.Second
+				}
+				timer.Reset(wait)
+				break
+			}
 		}
-		if wait <= 0 {
-			wait = time.Second
-		}
-		timer.Reset(wait)
 	}
 }
 
-// accountIDs 返回当前全部账户的 ID 列表
-func (s *server) accountIDs() []string {
-	records := s.deps.Store.Accounts()
-	ids := make([]string, len(records))
-	for i, r := range records {
-		ids[i] = r.ID
-	}
-	return ids
-}
-
-// readAccountQuota 在进行中的账户池刷新结束后读取单个账户的额度，用于后台错峰定时刷新
-func (s *server) readAccountQuota(ctx context.Context, id string) {
+// readAccountQuota 在进行中的账户池刷新结束后按后台空闲规则读取单个账户的额度，返回是否发出了上游读取
+func (s *server) readAccountQuota(ctx context.Context, id string) bool {
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
 	started := time.Now()
-	if err := s.deps.Service.RefreshQuota(ctx, id); err != nil && ctx.Err() == nil {
+	polled, err := s.deps.Service.RefreshActiveQuota(ctx, id)
+	if err != nil && ctx.Err() == nil {
 		slog.WarnContext(ctx, "读取额度摘要失败 | 错误="+err.Error(), "source", id)
 		slog.Info(fmt.Sprintf("额度刷新完成 | 失败=1 | 耗时=%s", time.Since(started).Round(time.Millisecond)), "source", "service")
 	}
+	return polled
 }
 
 // readQuotas 在进行中的账户池刷新结束后读取全部账户的额度，返回读取失败的账户及原因
@@ -356,6 +404,11 @@ func securityHeaders(next http.Handler) http.Handler {
 
 // portReserved 是 Windows 拒绝监听系统保留端口（Hyper-V、WSL2、Docker 的 WinNAT 保留端口段）时返回的 WSAEACCES
 const portReserved = syscall.Errno(10013)
+
+// portInUse 判断监听失败是否因为端口已被其他程序占用：Windows 的 WSAEADDRINUSE 或其他系统的 EADDRINUSE
+func portInUse(err error) bool {
+	return errors.Is(err, syscall.Errno(10048)) || errors.Is(err, syscall.EADDRINUSE)
+}
 
 // listenAfter 从 address 的下一个端口起依次监听，返回第一个监听成功的监听器
 func listenAfter(address string) (net.Listener, error) {

@@ -93,6 +93,12 @@ func Cost(model string, at time.Time, input, cached, output int64) (float64, boo
 	return (float64(input-cached)*value.input + float64(cached)*value.cached + float64(output)*value.output) / 1e6, ok
 }
 
+// Price 返回模型 ID 在 at 时刻每百万 token 的输入、缓存命中输入与输出美元单价，以及是否有单价
+func Price(model string, at time.Time) (input, cached, output float64, ok bool) {
+	value, ok := priceAt(model, at, 0)
+	return value.input, value.cached, value.output, ok
+}
+
 // priceAt 返回上游模型 ID 在 at 时刻、输入为 input 个 token 时生效的单价与是否有单价
 func priceAt(model string, at time.Time, input int64) (price, bool) {
 	for _, suffix := range tierSuffixes {

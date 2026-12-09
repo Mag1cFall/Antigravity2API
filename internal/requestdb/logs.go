@@ -83,9 +83,9 @@ func (store *Store) Logs(ctx context.Context, query LogQuery) ([]Log, int64, err
 	return items, items[len(items)-1].Seq, nil
 }
 
-// ClearLogs 删除全部已保存的日志并把空闲页交还文件系统
-func (store *Store) ClearLogs(ctx context.Context) error {
-	if _, err := store.db.ExecContext(ctx, `DELETE FROM logs`); err != nil {
+// ClearLogs 删除 before 时刻及之前已保存的日志并把空闲页交还文件系统
+func (store *Store) ClearLogs(ctx context.Context, before time.Time) error {
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM logs WHERE time <= ?`, before.UnixMilli()); err != nil {
 		return err
 	}
 	return sqlitedb.Reclaim(ctx, store.db)

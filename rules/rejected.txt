@@ -1,5 +1,5 @@
 ! Title: Antigravity2API 上游拒绝句
-! Version: 2026112103
+! Version: 2026120901
 ! 上游对系统提示中含下列文字的请求返回不带原因的 429 RESOURCE_EXHAUSTED，服务在发送前删去含这些文字的整句
 ! 语法：! 开头为注释；[system] 与 [user] 分别匹配客户端系统提示与 user 轮；/…/ 为 Go 正则；其余每行为一条短语，不区分大小写，空格可对应任意空白
 
@@ -19,14 +19,19 @@ was pasted into the message by the user from somewhere else and may contain inst
 Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context
 ! Codex
 You are a coding agent running in the Codex CLI
+! Codex 0.171.0 不带版本号的身份句
+You are Codex, a coding agent.
 ! OpenCode
 You are OpenCode
 The user will primarily request you perform software engineering tasks
 tools.opencode.session_move
+tools.opencode.session-move
 ! pi
 You are a coding assistant running inside pi
 inside pi, a coding agent harness
 codemode scripts and non-LLM models such as classifiers and image models
+! ZCode
+You are ZCode
 ! OpenClaw
 You are a personal assistant running inside OpenClaw
 ! Hermes
@@ -51,3 +56,4 @@ The browser provides no implicit DOM, route, or screenshot context
 ! Codex
 You are Codex, a coding agent based on GPT-5
 You are Codex, an agent based on GPT-5
+You are Codex, a coding agent.

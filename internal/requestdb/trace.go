@@ -224,6 +224,9 @@ func (t *Trace) Observe(event antigravity.Event) {
 		t.addUsage(event.Usage)
 		t.pending = nil
 	case antigravity.EventFinish:
+		if t.row.FirstEventMS == 0 {
+			t.row.FirstEventMS = max(time.Since(t.started).Milliseconds(), 1)
+		}
 		t.done, t.finish = true, event.FinishReason
 		if event.ProviderModel != "" {
 			t.row.ModelVersion = event.ProviderModel
@@ -342,7 +345,7 @@ func (t *Trace) Finish(at time.Time, status int, cause error, message string, ca
 	entry := Entry{Row: row}
 	if capture || row.State == StateFailed {
 		for _, attempt := range row.Attempts {
-			entry.Upstream = append(entry.Upstream, NewBody(attempt.Request, attempt.Response))
+			entry.Upstream = append(entry.Upstream, NewSizedBody(attempt.Request, attempt.RequestSize, attempt.Response, attempt.ResponseSize))
 		}
 	}
 	return entry

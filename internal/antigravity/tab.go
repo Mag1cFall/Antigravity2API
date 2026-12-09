@@ -100,7 +100,6 @@ func BuildTabEnvelope(project string, model CatalogModel, file TabFile, now time
 			Contents:          contents,
 			SystemInstruction: &WireContent{Role: wireRoleUser, Parts: []WirePart{{Text: tabSystemPrompt}}},
 			GenerationConfig:  WireGenerationConfig{MaxOutputTokens: tabMaxOutputTokens, ThinkingConfig: WireThinkingConfig{ThinkingBudget: &budget}},
-			SessionID:         sessionID,
 		},
 		Model:       model.ID,
 		UserAgent:   envelopeUserAgent,

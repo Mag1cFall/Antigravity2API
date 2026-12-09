@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"sync"
@@ -38,10 +39,11 @@ func (e *CooldownError) RetryAt(time.Time) time.Time {
 	return e.Until
 }
 
-// Status 表示一个账户的调度状态，Cooldown 为各额度组或模型的不可用截止时间
+// Status 表示一个账户的调度状态，Cooldown 为各额度组或模型的不可用截止时间，Exhausted 为其中按额度摘要判定用完的额度组与恢复时刻（不能清除）
 type Status struct {
-	Active   int
-	Cooldown map[string]time.Time
+	Active    int
+	Cooldown  map[string]time.Time
+	Exhausted map[string]time.Time
 }
 
 // Lease 表示占用中的一个账户并发槽位，Model 为该账户目录中的模型条目，Credits 为该账户是否开启 AI 积分超额使用
@@ -70,7 +72,7 @@ type entry struct {
 	active   int
 	// priority 为账户优先级，越大越先使用
 	priority int
-	// tier 为套餐等级，Free 为 0、Pro 为 1、Ultra 为 2
+	// tier 为套餐等级，取值见 auth.Account.Rank
 	tier int
 	// used 为最近一次被选中时的选择序号，从未被选中时为 0
 	used uint64
@@ -90,7 +92,9 @@ type Pool struct {
 	mu      sync.Mutex
 	entries []*entry
 	// cooldowns 是各账户按额度组或模型记录的冷却，账户移出与重新加入后保留
-	cooldowns   map[string]map[string]time.Time
+	cooldowns map[string]map[string]time.Time
+	// held 是各账户不随额度恢复解除的冷却范围（缺少许可等），由 Hold 记下，冷却被 Limit 延后、清除或重置时去掉
+	held        map[string]map[string]bool
 	sessions    map[string]binding
 	sweptAt     time.Time
 	concurrency int
@@ -99,13 +103,15 @@ type Pool struct {
 	now         func() time.Time
 	// picks 为已完成的选择次数
 	picks uint64
+	// seeded 是 SeedRotation 按账本读回的各账户选择序号，账户加入账户池时作为它的 used
+	seeded map[string]uint64
 	// reserve 为额度保留比例，额度组剩余比例不高于它时视为耗尽
 	reserve float64
 }
 
 // New 创建账户池，concurrency 为单账户并发上限
 func New(concurrency int) *Pool {
-	return &Pool{cooldowns: make(map[string]map[string]time.Time), sessions: make(map[string]binding), concurrency: concurrency, changed: make(chan struct{}), now: time.Now}
+	return &Pool{cooldowns: make(map[string]map[string]time.Time), held: make(map[string]map[string]bool), sessions: make(map[string]binding), concurrency: concurrency, changed: make(chan struct{}), now: time.Now}
 }
 
 // Configure 设置单账户并发上限与调度策略
@@ -125,9 +131,24 @@ func (p *Pool) Set(id string, models []antigravity.CatalogModel) {
 	if e := p.entry(id); e != nil {
 		e.models = models
 	} else {
-		p.entries = append(p.entries, &entry{id: id, models: models, cooldown: p.cooldown(id)})
+		p.entries = append(p.entries, &entry{id: id, models: models, cooldown: p.cooldown(id), used: p.seeded[id]})
 	}
 	p.notify()
+}
+
+// SeedRotation 按账本中各账户最近一次请求的时刻恢复 round-robin 的轮换顺序：越早用过的账户序号越小、越先被选中，账本里没有的账户最先被选中
+func (p *Pool) SeedRotation(last map[string]time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ids := slices.SortedFunc(maps.Keys(last), func(a, b string) int { return last[a].Compare(last[b]) })
+	p.seeded = make(map[string]uint64, len(ids))
+	for _, id := range ids {
+		p.picks++
+		p.seeded[id] = p.picks
+		if e := p.entry(id); e != nil {
+			e.used = p.picks
+		}
+	}
 }
 
 // Reserve 设置额度保留比例
@@ -182,7 +203,7 @@ func (p *Pool) SetQuota(id string, summary antigravity.QuotaSummary) {
 	p.notify()
 }
 
-// Replenish 按刚读到的额度摘要解除冷却：一个额度组的桶全部满额时解除该账户在该组与组内模型上的冷却，模型目录 quotaInfo 显示耗尽的模型仍按耗尽判定；返回是否解除了冷却
+// Replenish 按刚读到的额度摘要解除冷却：一个额度组的桶全部满额时解除该账户在该组与组内模型上的冷却（Hold 记下的除外），模型目录 quotaInfo 显示耗尽的模型仍按耗尽判定；返回是否解除了冷却
 func (p *Pool) Replenish(id string, summary antigravity.QuotaSummary) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -205,6 +226,9 @@ func (p *Pool) Replenish(id string, summary antigravity.QuotaSummary) bool {
 			continue
 		}
 		for scope := range p.cooldowns[id] {
+			if p.held[id][scope] {
+				continue
+			}
 			if model, ok := e.model(scope); scope == group || ok && e.group(model) == group {
 				delete(p.cooldowns[id], scope)
 				cleared = true
@@ -220,7 +244,8 @@ func (p *Pool) Reset(id string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	cleared := len(p.cooldowns[id]) > 0
-	delete(p.cooldowns, id)
+	clear(p.cooldowns[id])
+	delete(p.held, id)
 	p.notify()
 	return cleared
 }
@@ -232,8 +257,20 @@ func (p *Pool) Limit(id, scope string, until time.Time) {
 	until = until.Round(0)
 	if cooldown := p.cooldown(id); until.After(cooldown[scope]) {
 		cooldown[scope] = until
+		delete(p.held[id], scope)
 	}
 	p.notify()
+}
+
+// Hold 与 Limit 相同地冷却账户的一个范围，并让这项冷却不随 Replenish 读到的满额额度解除，用于缺少产品许可这类与额度无关的冷却
+func (p *Pool) Hold(id, scope string, until time.Time) {
+	p.Limit(id, scope, until)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.held[id] == nil {
+		p.held[id] = make(map[string]bool)
+	}
+	p.held[id][scope] = true
 }
 
 // Clear 清除账户在一个额度组或模型上的冷却，返回清除前是否有该项冷却
@@ -244,6 +281,7 @@ func (p *Pool) Clear(id, scope string) bool {
 		return false
 	}
 	delete(p.cooldowns[id], scope)
+	delete(p.held[id], scope)
 	p.notify()
 	return true
 }
@@ -380,7 +418,7 @@ func (p *Pool) Status(id string) (Status, bool) {
 		return Status{}, false
 	}
 	now := p.now()
-	status := Status{Active: e.active, Cooldown: make(map[string]time.Time)}
+	status := Status{Active: e.active, Cooldown: make(map[string]time.Time), Exhausted: make(map[string]time.Time)}
 	for scope, until := range e.cooldown {
 		if now.Before(until) {
 			status.Cooldown[scope] = until
@@ -389,6 +427,7 @@ func (p *Pool) Status(id string) (Status, bool) {
 	for _, model := range e.models {
 		if reset := e.exhausted(model, p.reserve); now.Before(reset) && reset.After(status.Cooldown[e.group(model)]) {
 			status.Cooldown[e.group(model)] = reset
+			status.Exhausted[e.group(model)] = reset
 		}
 	}
 	return status, true
@@ -560,12 +599,15 @@ func (p *Pool) notify() {
 	p.changed = make(chan struct{})
 }
 
-// model 返回账户目录中的模型
+// model 返回账户目录中的模型，目录未列出默认图像模型时视为每个账户都有它（官方 2.39.0 的生图回退）
 func (e *entry) model(id string) (antigravity.CatalogModel, bool) {
 	for _, model := range e.models {
 		if model.ID == id {
 			return model, true
 		}
+	}
+	if id == antigravity.DefaultImageModel {
+		return antigravity.CatalogModel{ID: id, ModelProvider: antigravity.ProviderGoogle, Kind: antigravity.KindImage}, true
 	}
 	return antigravity.CatalogModel{}, false
 }

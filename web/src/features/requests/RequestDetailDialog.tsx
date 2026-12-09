@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
-import { LoaderCircle } from 'lucide-react'
-import { Fragment, type ReactNode } from 'react'
+import { ChevronDown, LoaderCircle } from 'lucide-react'
+import { Fragment, type ReactNode, useState } from 'react'
 import { Link } from 'react-router'
 
 import { useRunning } from '@/app/events'
@@ -8,7 +8,7 @@ import { Tag } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Callout } from '@/components/ui/callout'
 import { CopyButton } from '@/components/ui/copy-button'
-import { Dialog, DialogContent } from '@/components/ui/dialog'
+import { Dialog, DialogContent, usePresence } from '@/components/ui/dialog'
 import { EmptyState, ErrorState, Loading } from '@/components/ui/states'
 import { DotList } from '@/components/ui/stats'
 import { Table, Td, Th } from '@/components/ui/table'
@@ -83,10 +83,13 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 // DetailBody 是请求详情的全部内容
 function DetailBody({ detail }: { detail: RequestDetail }) {
   const m = useMessages('requests')
+  const app = useMessages('app')
+  const u = useMessages('usage')
   const q = useMessages('quota')
   const s = useMessages('settings')
   const { locale } = useI18n()
   const keyName = useKeyName()
+  const [openAttempts, setOpenAttempts] = useState<ReadonlySet<number>>(new Set())
   const record = detail.record
   const n = (value: number) => formatNumber(value, locale)
   const typeNames: Record<string, string> = {
@@ -191,7 +194,13 @@ function DetailBody({ detail }: { detail: RequestDetail }) {
         <Row label={m.account}>
           <DotList
             items={[
-              record.account || m.none,
+              record.account ? (
+                record.account
+              ) : (
+                <Tooltip key="no-account" label={u.noAccountHint}>
+                  <span className="text-foreground-muted">{u.noAccount}</span>
+                </Tooltip>
+              ),
               record.quota_group && (
                 <span className="text-foreground-muted">{nameOf(q, record.quota_group)}</span>
               ),
@@ -279,50 +288,103 @@ function DetailBody({ detail }: { detail: RequestDetail }) {
               </tr>
             </thead>
             <tbody>
-              {record.attempts.map((attempt, index) => (
-                <tr key={index}>
-                  <Td className="text-xs break-words max-sm:basis-full">
-                    {attempt.account}
-                    {(attempt.hedge === true || attempt.superseded === true) && (
-                      <span className="mt-1 flex flex-wrap gap-1">
-                        {attempt.hedge && <Tag>{m.attemptHedge}</Tag>}
-                        {attempt.superseded && <Tag>{m.attemptSuperseded}</Tag>}
-                      </span>
+              {record.attempts.map((attempt, index) => {
+                const hasMeta = Boolean(attempt.url || attempt.trace_id)
+                const open = openAttempts.has(index)
+                return (
+                  <Fragment key={index}>
+                    <tr>
+                      <Td className="text-xs break-words max-sm:basis-full">
+                        {attempt.account}
+                        {(attempt.hedge === true || attempt.superseded === true) && (
+                          <span className="mt-1 flex flex-wrap gap-1">
+                            {attempt.hedge && <Tag>{m.attemptHedge}</Tag>}
+                            {attempt.superseded && <Tag>{m.attemptSuperseded}</Tag>}
+                          </span>
+                        )}
+                      </Td>
+                      <Td
+                        label={m.status}
+                        className={
+                          'text-right whitespace-nowrap max-sm:text-left ' +
+                          (attempt.status === 200 ? '' : 'text-error-text')
+                        }
+                      >
+                        {attempt.status || m.none}
+                        {attempt.code && (
+                          <span className="block font-mono text-xs">{attempt.code}</span>
+                        )}
+                      </Td>
+                      <Td
+                        label={m.duration}
+                        className="text-right whitespace-nowrap max-sm:text-left"
+                      >
+                        {formatDuration(attempt.duration_ms, locale)}
+                        {attempt.retry_delay && (
+                          <span className="block text-xs text-foreground-muted">
+                            {m.retryDelay} {attempt.retry_delay}
+                          </span>
+                        )}
+                      </Td>
+                      <Td label={m.error} className="text-xs break-words max-sm:basis-full">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="min-w-0 flex-1">
+                            {attempt.error ? serverText(attempt.error) : m.none}
+                          </span>
+                          {hasMeta && (
+                            <button
+                              type="button"
+                              aria-expanded={open}
+                              className="inline-flex shrink-0 items-center rounded-sm px-1 text-xs text-foreground-muted hover:bg-hover hover:text-foreground"
+                              onClick={() => {
+                                setOpenAttempts((current) => {
+                                  const next = new Set(current)
+                                  if (next.has(index)) next.delete(index)
+                                  else next.add(index)
+                                  return next
+                                })
+                              }}
+                            >
+                              {open ? app.collapse : app.details}
+                              <ChevronDown
+                                size={12}
+                                aria-hidden
+                                className={'transition-transform ' + (open ? 'rotate-180' : '')}
+                              />
+                            </button>
+                          )}
+                        </div>
+                      </Td>
+                    </tr>
+                    {hasMeta && open && (
+                      <tr className="bg-muted/40">
+                        <Td colSpan={4} className="py-2 text-xs max-sm:basis-full">
+                          <dl className="flex flex-col gap-1 font-mono text-foreground-muted">
+                            {attempt.url && (
+                              <div className="flex flex-wrap gap-x-2">
+                                <dt className="font-sans text-foreground-subtle">
+                                  {m.upstreamUrl}
+                                </dt>
+                                <dd className="min-w-0 break-all select-text">
+                                  {breakableURL(attempt.url)}
+                                </dd>
+                              </div>
+                            )}
+                            {attempt.trace_id && (
+                              <div className="flex flex-wrap gap-x-2">
+                                <dt className="font-sans text-foreground-subtle">{m.traceId}</dt>
+                                <dd className="min-w-0 break-all select-text">
+                                  {attempt.trace_id}
+                                </dd>
+                              </div>
+                            )}
+                          </dl>
+                        </Td>
+                      </tr>
                     )}
-                    <span className="mt-1 block font-mono text-foreground-muted">
-                      {breakableURL(attempt.url)}
-                    </span>
-                  </Td>
-                  <Td
-                    label={m.status}
-                    className={
-                      'text-right whitespace-nowrap max-sm:text-left ' +
-                      (attempt.status === 200 ? '' : 'text-error-text')
-                    }
-                  >
-                    {attempt.status || m.none}
-                    {attempt.code && (
-                      <span className="block font-mono text-xs">{attempt.code}</span>
-                    )}
-                  </Td>
-                  <Td label={m.duration} className="text-right whitespace-nowrap max-sm:text-left">
-                    {formatDuration(attempt.duration_ms, locale)}
-                    {attempt.retry_delay && (
-                      <span className="block text-xs text-foreground-muted">
-                        {m.retryDelay} {attempt.retry_delay}
-                      </span>
-                    )}
-                  </Td>
-                  <Td label={m.error} className="text-xs break-words max-sm:basis-full">
-                    {attempt.error ? serverText(attempt.error) : m.none}
-                    {attempt.trace_id && (
-                      <span className="mt-1 block font-mono text-foreground-muted">
-                        {m.traceId} {attempt.trace_id}
-                      </span>
-                    )}
-                  </Td>
-                </tr>
-              ))}
+                  </Fragment>
+                )
+              })}
             </tbody>
           </Table>
         </section>
@@ -368,27 +430,32 @@ function DetailBody({ detail }: { detail: RequestDetail }) {
 export function RequestDetailDialog({ id, onClose }: { id: string | null; onClose: () => void }) {
   const m = useMessages('requests')
   const app = useMessages('app')
-  const running = useRunning().some((record) => record.id === id)
+  const open = id !== null
+  const mounted = usePresence(open)
+  const [retainedId, setRetainedId] = useState(id)
+  if (id !== null && id !== retainedId) setRetainedId(id)
+  const shownId = id ?? (mounted ? retainedId : null)
+  const running = useRunning().some((record) => record.id === shownId)
   const detail = useQuery({
-    queryKey: ['request', id],
-    queryFn: () => api<RequestDetail>('/api/usage/records/' + encodeURIComponent(id ?? '')),
-    enabled: id !== null && !running,
+    queryKey: ['request', shownId],
+    queryFn: () => api<RequestDetail>('/api/usage/records/' + encodeURIComponent(shownId ?? '')),
+    enabled: open && !running,
   })
   return (
     <Dialog
-      open={id !== null}
-      onOpenChange={(open) => {
-        if (!open) onClose()
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onClose()
       }}
     >
-      {id !== null && (
+      {mounted && shownId !== null && (
         <DialogContent
           width="detail"
           title={detail.data?.record.model ?? m.detail}
           description={
             <span className="flex items-center gap-1">
-              <span className="font-mono text-xs wrap-anywhere">{id}</span>
-              <CopyButton value={id} label={m.copyId} copiedLabel={m.copied} />
+              <span className="font-mono text-xs wrap-anywhere">{shownId}</span>
+              <CopyButton value={shownId} label={m.copyId} copiedLabel={m.copied} />
             </span>
           }
           closeLabel={app.closeDialog}

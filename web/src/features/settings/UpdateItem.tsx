@@ -1,5 +1,5 @@
 import { ExternalLink, RefreshCw } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogTrigger } from '@/components/ui/dialog'
@@ -8,12 +8,21 @@ import { toast } from '@/components/ui/toast'
 import { useApplyUpdate, useCheckUpdate, useUpdateStatus } from '@/features/service/queries'
 import { formatFullDateTime } from '@/lib/format'
 import { fill, useI18n, useMessages } from '@/lib/i18n'
-import { markdown } from '@/lib/markdown'
 
 // restartTimeout 是在线更新后等新版本接管的毫秒数，超过后提示新版本没有启动
 const restartTimeout = 60_000
 
-// UpdateItem 是关于页的在线更新：读取 GitHub 最新发行版本，确认框显示该版本的发行说明与发布页链接，确认后下载校验并重启到新版本，重启后 restartTimeout 内新版本没有接管时提示重新打开并给出日志目录；读取更新状态失败时显示原因与检查更新
+// releaseNotes 返回 GitHub 渲染的发行说明 HTML，其中的链接在新标签页打开
+function releaseNotes(html: string) {
+  const document = new DOMParser().parseFromString(html, 'text/html')
+  for (const link of document.querySelectorAll('a')) {
+    link.target = '_blank'
+    link.rel = 'noopener noreferrer'
+  }
+  return document.body.innerHTML
+}
+
+// UpdateItem 是关于页的在线更新：读取 GitHub 最新发行版本，确认框显示该版本的发行说明与发布页链接，确认后下载并重启到新版本，重启后 restartTimeout 内新版本没有接管时提示重新打开并给出日志目录；读取更新状态失败时显示原因与检查更新
 export function UpdateItem() {
   const m = useMessages('update')
   const { locale } = useI18n()
@@ -23,6 +32,8 @@ export function UpdateItem() {
   const [confirming, setConfirming] = useState(false)
   const [stalled, setStalled] = useState(false)
   const data = status.data
+  const notes = data?.notes ?? ''
+  const notesHtml = useMemo(() => releaseNotes(notes), [notes])
   const restarting =
     !!data && (apply.isPending || data.updating) && data.progress?.stage === 'restart'
   useEffect(() => {
@@ -60,12 +71,14 @@ export function UpdateItem() {
         {checkButton}
       </span>
     ) : (
-      <span className="text-foreground-muted">{m.checking}</span>
+      <span className="inline-flex min-h-control-sm items-center text-foreground-muted">
+        {m.checking}
+      </span>
     )
   }
   if (data.mode !== 'binary') {
     return (
-      <span className="text-foreground-muted">
+      <span className="inline-flex min-h-control-sm items-center text-foreground-muted">
         {data.mode === 'container' ? m.container : m.development}
       </span>
     )
@@ -92,14 +105,9 @@ export function UpdateItem() {
       <span className="flex w-full max-w-field flex-col gap-2">
         <span role="status" className="flex justify-between gap-3">
           <span>
-            {fill(
-              progress?.stage === 'verify'
-                ? m.verifying
-                : progress?.stage === 'install'
-                  ? m.installing
-                  : m.downloading,
-              { version: latest },
-            )}
+            {fill(progress?.stage === 'install' ? m.installing : m.downloading, {
+              version: latest,
+            })}
           </span>
           <span className="text-foreground-muted tabular-nums">
             {progress && progress.total > 0
@@ -173,10 +181,10 @@ export function UpdateItem() {
               </>
             }
           >
-            {data.notes && (
+            {data.notes && notesHtml && (
               <div
                 className="max-h-[50vh] overflow-y-auto text-sm leading-6 [overflow-wrap:anywhere] [&_a]:text-primary [&_a]:underline [&_code]:rounded-sm [&_code]:bg-muted [&_code]:px-1 [&_code]:font-mono [&_code]:text-xs [&_h1]:mt-4 [&_h1]:font-semibold [&_h1:first-child]:mt-0 [&_h2]:mt-4 [&_h2]:font-semibold [&_h2:first-child]:mt-0 [&_h3]:mt-3 [&_h3]:font-semibold [&_li]:mt-1 [&_ol]:list-decimal [&_ol]:pl-6 [&_p]:mt-2 [&_table]:mt-2 [&_table]:w-full [&_td]:border [&_td]:border-border [&_td]:px-2 [&_td]:py-1 [&_th]:border [&_th]:border-border [&_th]:px-2 [&_th]:py-1 [&_th]:text-left [&_ul]:mt-2 [&_ul]:list-disc [&_ul]:pl-6"
-                dangerouslySetInnerHTML={{ __html: markdown.render(data.notes) }}
+                dangerouslySetInnerHTML={{ __html: notesHtml }}
               />
             )}
             {data.url && (

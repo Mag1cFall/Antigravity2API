@@ -1,4 +1,5 @@
 import type { LogEntry, LogLevel } from '@/features/logs/types'
+import type { Locale } from '@/lib/format'
 import { serverText } from '@/lib/i18n'
 
 // levelRank 是日志级别的严重程度
@@ -27,34 +28,51 @@ export function parseLogFilter(params: URLSearchParams): LogFilter {
   }
 }
 
-// requestStages 返回各进行中请求的当前阶段：该请求最近一条 request.progress 日志的首行去掉模型一项，各项按界面语言翻译后以中点相连，键为请求 ID
-export function requestStages(logs: LogEntry[]) {
+// requestStages 返回各进行中请求的当前阶段：该请求最近一条 request.progress 日志的首行去掉模型一项，各项按界面语言翻译后以中点相连，键为请求 ID；给定 ids 时倒序查找并在找齐后停止
+export function requestStages(logs: LogEntry[], ids?: ReadonlySet<string>, locale?: Locale) {
   const stages = new Map<string, string>()
-  for (const entry of logs) {
-    if (entry.request_id && entry.event === 'request.progress') {
-      const line = entry.message.split('\n')[0] ?? ''
-      stages.set(
-        entry.request_id,
-        line
-          .split(' | ')
-          .filter((part) => !part.startsWith('模型='))
-          .map(serverText)
-          .join(' · '),
-      )
-    }
+  if (ids?.size === 0) return stages
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const entry = logs[i]
+    if (!entry?.request_id || entry.event !== 'request.progress') continue
+    if (ids && !ids.has(entry.request_id)) continue
+    if (stages.has(entry.request_id)) continue
+    const line = entry.message.split('\n')[0] ?? ''
+    stages.set(
+      entry.request_id,
+      line
+        .split(' | ')
+        .filter((part) => !part.startsWith('模型='))
+        .map((part) => serverText(part, locale))
+        .join(' · '),
+    )
+    if (stages.size === ids?.size) break
   }
   return stages
 }
 
+// translatedCache 按日志条目与界面语言缓存翻译后的小写检索串，避免实时过滤时对历史日志重复翻译
+const translatedCache = new WeakMap<LogEntry, { lang: string; text: string }>()
+
+// translatedLower 返回条目的小写翻译文本并按界面语言缓存
+function translatedLower(entry: LogEntry, locale?: Locale) {
+  const lang = locale ?? document.documentElement.lang
+  const cached = translatedCache.get(entry)
+  if (cached?.lang === lang) return cached.text
+  const text = serverText(entry.message, locale).toLowerCase()
+  translatedCache.set(entry, { lang, text })
+  return text
+}
+
 // matchLog 判断日志是否达到最低级别、来源相同，且消息原文、按界面语言翻译的消息或来源包含搜索词
-export function matchLog(entry: LogEntry, filter: LogFilter) {
+export function matchLog(entry: LogEntry, filter: LogFilter, locale?: Locale) {
   if (filter.level !== 'all' && levelRank[entry.level] < levelRank[filter.level]) return false
   if (filter.source && entry.source !== filter.source) return false
   const needle = filter.q.trim().toLowerCase()
   return (
     !needle ||
     entry.message.toLowerCase().includes(needle) ||
-    serverText(entry.message).toLowerCase().includes(needle) ||
+    translatedLower(entry, locale).includes(needle) ||
     entry.source.toLowerCase().includes(needle)
   )
 }

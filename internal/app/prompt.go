@@ -18,9 +18,9 @@ type promptPreviewRequest struct {
 	prompt.Custom
 }
 
-// getPromptTemplates 返回内置三档的模板与按官方顺序排列的官方段原文
+// getPromptTemplates 返回当前生效客户端版本内置三档的模板与按官方顺序排列的官方段原文
 func (s *server) getPromptTemplates(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, promptTemplates{Tiers: prompt.Builtins, Sections: prompt.Sections})
+	writeJSON(w, http.StatusOK, promptTemplates{Tiers: prompt.ActiveBuiltins(), Sections: prompt.ActiveSections()})
 }
 
 // previewPrompt 以预览数据渲染档位的系统指令与首轮 user 消息，自定义档用请求中的模板

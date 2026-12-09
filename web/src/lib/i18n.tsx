@@ -1,4 +1,4 @@
-import { createContext, Fragment, type ReactNode, use, useMemo, useState } from 'react'
+import { createContext, Fragment, type ReactNode, use, useEffect, useMemo, useState } from 'react'
 
 import type { Locale } from '@/lib/format'
 import { Translator } from '@/lib/translator'
@@ -113,15 +113,13 @@ function initialLocale(): Locale {
 let current = initialLocale()
 document.documentElement.lang = current
 
-// loadInitialLocale 加载启动时界面语言的文案，渲染应用前调用
-export function loadInitialLocale() {
-  return loadLocale(current)
-}
+// initialLoad 在模块载入时立即开始拉取初始语言包，不阻塞应用挂载与接口预取
+const initialLoad = loadLocale(current)
 
-// serverText 把服务生成的简体中文日志、错误与状态说明换成当前界面语言，上游原文、账户、模型名与数值保持原样
-export function serverText(text: string) {
-  if (current === 'zh-CN') return text
-  const translator = (translators[current] ??= new Translator(serverTables[current] ?? {}, current))
+// serverText 把服务生成的简体中文日志、错误与状态说明换成指定或当前界面语言，上游原文、账户、模型名与数值保持原样
+export function serverText(text: string, locale: Locale = current) {
+  if (locale === 'zh-CN') return text
+  const translator = (translators[locale] ??= new Translator(serverTables[locale] ?? {}, locale))
   return translator.translate(text)
 }
 
@@ -134,9 +132,20 @@ interface I18nValue {
 // I18nContext 向组件树提供当前界面语言
 const I18nContext = createContext<I18nValue | null>(null)
 
-// I18nProvider 提供当前界面语言；切换时先加载该语言的文案，再保存并同步到 html lang
+// I18nProvider 提供当前界面语言；初始语言包与应用接口并行加载，切换时先加载该语言的文案，再保存并同步到 html lang
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState(current)
+  const [ready, setReady] = useState(() => catalogs[current] !== undefined)
+  useEffect(() => {
+    if (ready) return
+    let active = true
+    void initialLoad.then(() => {
+      if (active) setReady(true)
+    })
+    return () => {
+      active = false
+    }
+  }, [ready])
   const value = useMemo<I18nValue>(
     () => ({
       locale,
@@ -154,6 +163,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     }),
     [locale],
   )
+  if (!ready) return null
   return <I18nContext value={value}>{children}</I18nContext>
 }
 

@@ -34,7 +34,7 @@ function bestAccount(accounts: Account[], group: QuotaGroup) {
   let best: { account: Account; fraction: number } | undefined
   for (const account of accounts) {
     if (statusOf(account) !== 'ready' && statusOf(account) !== 'cooling') continue
-    if (account.cooldown?.[group]) continue
+    if (account.cooldown?.[group] || account.exhausted?.[group]) continue
     const fraction = available(account.quota, group)
     if (fraction === null || fraction <= 0) continue
     if (!best || fraction > best.fraction) best = { account, fraction }
@@ -117,7 +117,7 @@ function RecentRequests({ now }: { now: Date }) {
         }
       />
       {recent.isPending ? (
-        <Loading label={app.loading} />
+        <Loading label={app.loading} rows={5} />
       ) : recent.isError ? (
         <ErrorState
           title={m.loadFailed}
@@ -247,7 +247,9 @@ export function DashboardPage() {
           </>
         }
       />
-      {!(steps.endpoint && steps.client) && !progress.dismissed && <SetupBanner steps={steps} />}
+      {!usage.isPending && !(steps.endpoint && steps.client) && !progress.dismissed && (
+        <SetupBanner steps={steps} />
+      )}
       <Overview accounts={list} now={now} />
     </>
   )

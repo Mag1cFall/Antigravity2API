@@ -64,7 +64,7 @@ export function CapabilityList() {
   const m = useMessages('connect')
   const app = useMessages('app')
   const text = useCapabilityText()
-  const { origin, apiKey, modelFor } = useExampleInputs()
+  const { origin, apiKey, displayKey, modelFor } = useExampleInputs()
   const [detail, setDetail] = useState<{ capability: Capability; from: HTMLElement }>()
   const [shown, setShown] = useState(false)
   const [chosen, setChosen] = useState(0)
@@ -131,6 +131,7 @@ export function CapabilityList() {
                 route={example}
                 protocol={example.name}
                 auth={authHeaders[example.protocol](apiKey)}
+                displayAuth={authHeaders[example.protocol](displayKey)}
                 model={modelFor(example.model)}
                 origin={origin}
               />

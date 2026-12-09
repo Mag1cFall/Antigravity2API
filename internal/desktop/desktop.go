@@ -6,10 +6,12 @@ package desktop
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -30,8 +32,10 @@ type Options struct {
 	DataDir string
 	// Hidden 为 true 时启动后只显示托盘
 	Hidden bool
-	// Serve 在取得单实例锁后运行服务，直到 ctx 取消；开始监听后以可从本机访问的监听地址（主机与端口）调用 ready
-	Serve func(ctx context.Context, ready func(address string)) error
+	// HideDock 为 true 时 macOS 只显示菜单栏图标，不显示 Dock 图标
+	HideDock bool
+	// Serve 在取得单实例锁后运行服务，直到 ctx 取消；开始监听后以可从本机访问的监听地址（主机与端口）调用 ready，账户列表变化时以 GET /api/accounts 中 accounts 数组的 JSON 调用 accounts
+	Serve func(ctx context.Context, ready func(address string), accounts func(list []byte)) error
 }
 
 // HiddenFlag 是开机启动附带的启动参数名，cmd 解析到它时设置 Options.Hidden
@@ -54,6 +58,15 @@ const routePrefix = "desktop:route:"
 
 // maximisedEvent 是通知页面窗口最大化状态的事件名
 const maximisedEvent = "desktop:maximised"
+
+// dockPrefix 为页面保存 HIDE_DOCK_ICON 后发送的消息前缀，其后为 show 或 hide
+const dockPrefix = "desktop:dock:"
+
+// pickPrefix 为页面请求系统选择文件夹对话框的消息前缀，其后为 JSON {"title","start"}
+const pickPrefix = "desktop:pick:"
+
+// pickedEvent 是把系统对话框所选文件夹交回页面的事件名，detail 为路径，取消时为空串
+const pickedEvent = "desktop:picked"
 
 // closeToTray 表示关闭窗口后应用留在托盘，窗口与 WebView 一并销毁，再次显示时重建；Linux 的托盘依赖桌面环境扩展，关闭窗口即退出
 var closeToTray = runtime.GOOS != "linux"
@@ -127,10 +140,16 @@ func Run(options Options) error {
 		current.Show()
 		current.UnMinimise()
 		current.Focus()
+		activateApp()
+	}
+	policy := application.ActivationPolicyRegular
+	if options.HideDock {
+		policy = application.ActivationPolicyAccessory
 	}
 	app = application.New(application.Options{
 		Name: options.Title,
 		Icon: icon,
+		Mac:  application.MacOptions{ActivationPolicy: policy},
 		SingleInstance: &application.SingleInstanceOptions{
 			UniqueID:               uniqueID,
 			OnSecondInstanceLaunch: func(application.SecondInstanceData) { show() },
@@ -138,11 +157,15 @@ func Run(options Options) error {
 		Windows: application.WindowsOptions{WebviewUserDataPath: dataDir, AdditionalBrowserArgs: []string{"--disable-lcd-text"}, DisableQuitOnLastWindowClosed: closeToTray, WndProcInterceptor: func(hwnd uintptr, msg uint32, wParam, lParam uintptr) (uintptr, bool) {
 			return menu.message(hwnd, msg, wParam, lParam)
 		}},
-		RawMessageHandler: func(_ application.Window, message string, _ *application.OriginInfo) {
+		RawMessageHandler: func(source application.Window, message string, _ *application.OriginInfo) {
 			if menu.handle(message) {
 				return
 			}
-			if target, ok := strings.CutPrefix(message, openPrefix); ok {
+			if request, ok := strings.CutPrefix(message, pickPrefix); ok {
+				go pickFolder(app, source, request)
+			} else if dock, ok := strings.CutPrefix(message, dockPrefix); ok {
+				setDockIcon(dock == "show")
+			} else if target, ok := strings.CutPrefix(message, openPrefix); ok {
 				openBrowser(app, target)
 			} else if route, ok := strings.CutPrefix(message, routePrefix); ok && strings.HasPrefix(route, "/") {
 				placement.Lock()
@@ -160,7 +183,7 @@ func Run(options Options) error {
 		webview = false
 		menu = addTray(app, options, page, false, show)
 		slog.Warn("没有找到 WebView2 运行时，管理端在默认浏览器中打开")
-		return serve(app, options, func(address string) {
+		return serve(app, options, menu, func(address string) {
 			page.Host = address
 			if !options.Hidden {
 				app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) { show() })
@@ -218,7 +241,7 @@ func Run(options Options) error {
 
 	hosted := trayHosted()
 	menu = addTray(app, options, page, true, show)
-	return serve(app, options, func(address string) {
+	return serve(app, options, menu, func(address string) {
 		page.Host = address
 		if !hosted {
 			slog.Info("桌面环境没有系统托盘，托盘图标在系统托盘可用后出现")
@@ -229,8 +252,32 @@ func Run(options Options) error {
 	})
 }
 
-// serve 在后台运行服务，开始监听后以监听地址调用 ready（先行结束时不调用），再运行应用直到退出；服务先于退出结束时显示其错误并退出应用
-func serve(app *application.App, options Options, ready func(address string)) error {
+// pickFolder 按页面请求打开附着在 window 上的系统选择文件夹对话框，从 start（相对路径按数据目录解析）或其最近的已存在上级目录开始，把所选路径以 pickedEvent 交回页面
+func pickFolder(app *application.App, window application.Window, request string) {
+	var options struct{ Title, Start string }
+	_ = json.Unmarshal([]byte(request), &options)
+	start, _ := filepath.Abs(options.Start)
+	for {
+		if info, err := os.Stat(start); err == nil && info.IsDir() {
+			break
+		}
+		parent := filepath.Dir(start)
+		if parent == start {
+			start = ""
+			break
+		}
+		start = parent
+	}
+	path, err := app.Dialog.OpenFile().SetTitle(options.Title).SetDirectory(start).CanChooseFiles(false).CanChooseDirectories(true).CanCreateDirectories(true).AttachToWindow(window).PromptForSingleSelection()
+	if err != nil && err.Error() != "cancelled by user" {
+		slog.Warn("打开选择文件夹对话框失败 | 错误=" + err.Error())
+	}
+	encoded, _ := json.Marshal(path)
+	window.ExecJS(fmt.Sprintf("window.dispatchEvent(new CustomEvent(%q,{detail:%s}))", pickedEvent, encoded))
+}
+
+// serve 在后台运行服务，开始监听后以监听地址调用 ready（先行结束时不调用），账户列表交给托盘，再运行应用直到退出；服务先于退出结束时显示其错误并退出应用
+func serve(app *application.App, options Options, menu *tray, ready func(address string)) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var served error
@@ -238,7 +285,7 @@ func serve(app *application.App, options Options, ready func(address string)) er
 	listening := make(chan string, 1)
 	go func() {
 		defer close(finished)
-		served = options.Serve(ctx, func(address string) { listening <- address })
+		served = options.Serve(ctx, func(address string) { listening <- address }, menu.setAccounts)
 	}()
 	select {
 	case address := <-listening:
@@ -301,10 +348,13 @@ func markReady(window *application.WebviewWindow) {
 	window.HandleMessage("wails:runtime:ready")
 }
 
-// openBrowser 用系统浏览器打开 http 与 https 链接
+// externalSchemes 是交给系统打开的链接协议：网页与接入页各客户端的一键导入协议（web/src/features/connect/clients.ts）
+var externalSchemes = []string{"http", "https", "ccswitch", "magpie", "cherrystudio"}
+
+// openBrowser 用系统默认程序打开 externalSchemes 中协议的链接，网页由浏览器打开，一键导入链接拉起对应客户端
 func openBrowser(app *application.App, target string) {
 	link, err := url.Parse(target)
-	if err != nil || (link.Scheme != "http" && link.Scheme != "https") {
+	if err != nil || !slices.Contains(externalSchemes, link.Scheme) {
 		return
 	}
 	if err := app.Browser.OpenURL(link.String()); err != nil {

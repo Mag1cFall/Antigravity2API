@@ -3,6 +3,7 @@ package api
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/Mag1cFall/Antigravity2API/internal/antigravity"
 	"github.com/Mag1cFall/Antigravity2API/internal/requestdb"
+	"github.com/Mag1cFall/Antigravity2API/internal/tokencount"
 )
 
 // liveVersions 为 Gemini Live API WebSocket 路径中的接口版本
@@ -184,12 +186,13 @@ func (s *server) serveLive(ctx context.Context, conn *websocket.Conn, live antig
 	if model == "" {
 		return invalidLive("setup.model is required")
 	}
+	cascade := uuid.NewString()
 	requestdb.TraceFrom(ctx).SetRequest(true, model)
-	session, err := live.OpenLive(ctx, antigravity.LiveRequest{Model: model, Setup: func(catalog antigravity.CatalogModel) ([][]byte, error) {
+	session, err := live.OpenLive(ctx, antigravity.LiveRequest{Model: model, Setup: func(catalog antigravity.CatalogModel, device antigravity.Device) ([][]byte, error) {
 		if catalog.Kind == antigravity.KindTranscription {
 			return transcriptionSetup(first.Setup, catalog)
 		}
-		return voiceSetup(setup, catalog)
+		return voiceSetup(setup, catalog, device, cascade)
 	}})
 	if err != nil {
 		var local httpStatusError
@@ -207,7 +210,7 @@ func (s *server) serveLive(ctx context.Context, conn *websocket.Conn, live antig
 		}
 	}()
 	if session.Voice {
-		cause = s.serveVoice(ctx, conn, session, setup)
+		cause = s.serveVoice(ctx, conn, session, setup, cascade)
 	} else {
 		cause = serveTranscription(ctx, conn, session)
 	}
@@ -233,10 +236,13 @@ func transcriptionSetup(raw json.RawMessage, model antigravity.CatalogModel) ([]
 // 消息映射与用量口径见 docs/protocol.md「Live」
 func serveTranscription(ctx context.Context, conn *websocket.Conn, session *antigravity.LiveSession) error {
 	trace := requestdb.TraceFrom(ctx)
-	var audioBytes, words atomic.Int64
+	var audioBytes atomic.Int64
+	var closing atomic.Bool
+	// transcript 为上游逐段返回的转写文本，只由读取上游的协程写入，该协程结束后计数
+	var transcript strings.Builder
 	defer func() {
 		input := audioBytes.Load() * transcriptionTokensPerSecond / (antigravity.VoiceMicRate * 2)
-		output := words.Load()
+		output := tokencount.Text(session.Model.ModelProvider, transcript.String())
 		trace.Observe(antigravity.Event{Kind: antigravity.EventUsage, Usage: &antigravity.Usage{InputTokens: input, OutputTokens: output, TotalTokens: input + output}})
 	}()
 	forward := func(raw []byte) error {
@@ -252,7 +258,10 @@ func serveTranscription(ctx context.Context, conn *websocket.Conn, session *anti
 			} `json:"serverContent"`
 		}
 		if json.Unmarshal(message, &content) == nil && content.ServerContent.InputTranscription.Text != "" {
-			words.Add(int64(len(strings.Fields(content.ServerContent.InputTranscription.Text))))
+			transcript.WriteString(content.ServerContent.InputTranscription.Text)
+		}
+		if closing.Load() {
+			return nil
 		}
 		return conn.Write(ctx, websocket.MessageBinary, message)
 	}
@@ -299,6 +308,19 @@ func serveTranscription(ctx context.Context, conn *websocket.Conn, session *anti
 		session.Stream.Close()
 		return err
 	case err := <-client:
+		if liveEnded(err) {
+			closing.Store(true)
+			if closer, ok := session.Stream.(interface{ CloseSend() error }); ok && closer.CloseSend() == nil {
+				timer := time.NewTimer(2 * time.Second)
+				select {
+				case <-upstream:
+					timer.Stop()
+					session.Stream.Close()
+					return err
+				case <-timer.C:
+				}
+			}
+		}
 		session.Stream.Close()
 		<-upstream
 		return err
@@ -375,8 +397,8 @@ func transcriptionInput(data []byte) ([]transcriptionMessage, error) {
 	return messages, nil
 }
 
-// voiceSetup 校验语音会话的 setup 并编码官方 StreamVoice setup 与 settings_update：音色取 speechConfig，语言提示取 speechConfig.languageCode，计划模型为该 Agent 模型
-func voiceSetup(setup liveSetup, model antigravity.CatalogModel) ([][]byte, error) {
+// voiceSetup 校验语音会话的 setup 并编码官方 StreamVoice setup 与 settings_update：音色取 speechConfig，语言提示优先取 speechConfig.languageCode，未传时按账户机器档案语言经官方规则生成，计划模型为该 Agent 模型
+func voiceSetup(setup liveSetup, model antigravity.CatalogModel, device antigravity.Device, cascade string) ([][]byte, error) {
 	enum, ok := antigravity.ModelEnum(model)
 	if !ok {
 		return nil, fmt.Errorf("model %s has no voice mode plan model", model.ID)
@@ -414,8 +436,23 @@ func voiceSetup(setup liveSetup, model antigravity.CatalogModel) ([][]byte, erro
 			languages = []string{speech.LanguageCode}
 		}
 	}
+	if len(languages) == 0 {
+		if language := antigravity.VoiceLanguageHint(device.Locale()); language != "" {
+			languages = []string{language}
+		}
+	}
 	return [][]byte{
-		antigravity.VoiceSetupMessage(antigravity.VoiceSetup{Cascade: uuid.NewString(), Voice: voice, Rate: antigravity.VoiceMicRate, PlanModel: enum, Languages: languages}),
+		antigravity.VoiceSetupMessage(antigravity.VoiceSetup{
+			Cascade:               cascade,
+			Voice:                 voice,
+			Rate:                  antigravity.VoiceMicRate,
+			PlanModel:             enum,
+			RuntimeEnvironment:    antigravity.VoiceRuntimeEnvironment(device),
+			LanguageServerVersion: antigravity.ClientVersion(),
+			Backend:               antigravity.VoiceBackendLocal,
+			Languages:             languages,
+			CallID:                rand.Text(),
+		}),
 		antigravity.VoiceSettingsMessage(enum),
 	}, nil
 }
@@ -431,7 +468,9 @@ type voiceSession struct {
 	observer   antigravity.LiveConn
 	setup      liveSetup
 	model      string
+	cascade    string
 	trajectory string
+	micSeq     int64
 	inputText  bool
 	outputText bool
 	// mic 为待发送的 16 kHz 麦克风音频
@@ -448,6 +487,7 @@ type voiceSession struct {
 	resample *resampler.Resampler
 	rate     int
 	failed   chan error
+	closing  atomic.Bool
 	write    sync.Mutex
 }
 
@@ -478,33 +518,54 @@ func (v *voiceSession) fail(err error) {
 
 // serveVoice 运行官方语音模式双向流会话，桥接麦克风音频、识别转写、语音回复与智能体函数调用
 // 帧节奏与消息映射见 docs/protocol.md「语音模式双向流」与「Live」
-func (s *server) serveVoice(ctx context.Context, conn *websocket.Conn, session *antigravity.LiveSession, setup liveSetup) error {
+func (s *server) serveVoice(ctx context.Context, conn *websocket.Conn, session *antigravity.LiveSession, setup liveSetup, cascade string) (cause error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	v := &voiceSession{
-		server: s, ctx: ctx, conn: conn, stream: session.Stream, session: session, observer: session.ObserverStream, setup: setup, model: session.Model.ID, trajectory: uuid.NewString(),
+		server: s, ctx: ctx, conn: conn, stream: session.Stream, session: session, observer: session.ObserverStream, setup: setup, model: session.Model.ID, cascade: cascade, trajectory: uuid.NewString(),
 		inputText: len(setup.InputTranscription) > 0, outputText: len(setup.OutputTranscription) > 0,
 		tools: make(chan []json.RawMessage, 1), failed: make(chan error, 1), rate: antigravity.VoiceMicRate,
 	}
 	v.quiet = time.AfterFunc(time.Hour, v.endTurn)
 	v.quiet.Stop()
 	defer v.quiet.Stop()
-	var recognizing sync.WaitGroup
+	var pacing, receiving, recognizing sync.WaitGroup
 	defer func() {
+		v.closing.Store(true)
 		cancel()
 		v.mu.Lock()
 		observer := v.observer
 		v.mu.Unlock()
 		observer.Close()
+		pacing.Wait()
 		recognizing.Wait()
 		v.mu.Lock()
 		if v.observer != session.ObserverStream {
 			v.observer.Close()
 		}
 		v.mu.Unlock()
+		if liveEnded(cause) {
+			if closer, ok := v.stream.(interface{ CloseSend() error }); ok && closer.CloseSend() == nil {
+				done := make(chan struct{})
+				go func() {
+					receiving.Wait()
+					close(done)
+				}()
+				timer := time.NewTimer(2 * time.Second)
+				select {
+				case <-done:
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
+		}
 	}()
 	ready := make(chan struct{})
-	go v.receive(session.First, ready)
+	receiving.Add(1)
+	go func() {
+		defer receiving.Done()
+		v.receive(session.First, ready)
+	}()
 	select {
 	case <-ready:
 	case err := <-v.failed:
@@ -515,7 +576,11 @@ func (s *server) serveVoice(ctx context.Context, conn *websocket.Conn, session *
 	if err := v.send(map[string]any{"setupComplete": map[string]any{}}); err != nil {
 		return err
 	}
-	go v.pace()
+	pacing.Add(1)
+	go func() {
+		defer pacing.Done()
+		v.pace()
+	}()
 	go v.read()
 	recognizing.Add(1)
 	go func() {
@@ -535,40 +600,43 @@ func (v *voiceSession) receive(first []byte, ready chan struct{}) {
 	raw := first
 	opened := false
 	for {
-		message, err := antigravity.ParseVoiceMessage(raw)
-		if err != nil {
-			v.fail(err)
-			return
-		}
-		switch {
-		case message.State == 5:
-			v.fail(fmt.Errorf("voice session failed: %s", message.Failure))
-			return
-		case message.State == 2 && !opened:
-			opened = true
-			close(ready)
-		case message.Call != nil:
-			if err := v.call(message.Call); err != nil {
+		if !v.closing.Load() {
+			message, err := antigravity.ParseVoiceMessage(raw)
+			if err != nil {
 				v.fail(err)
 				return
 			}
-		case message.Audio != nil:
-			err = v.audio(message.Audio)
-		case message.Speech != "" && v.outputText:
-			err = v.send(map[string]any{"serverContent": map[string]any{"outputTranscription": map[string]any{"text": message.Speech}}})
-		case message.User != "" && message.UserFinal && v.inputText:
-			err = v.send(map[string]any{"serverContent": map[string]any{"inputTranscription": map[string]any{"text": message.User}}})
-		case message.Clear:
-			v.mu.Lock()
-			v.talking = false
-			v.mu.Unlock()
-			v.quiet.Stop()
-			err = v.send(map[string]any{"serverContent": map[string]any{"interrupted": true}})
+			switch {
+			case message.State == 5:
+				v.fail(fmt.Errorf("voice session failed: %s", message.Failure))
+				return
+			case message.State == 2 && !opened:
+				opened = true
+				close(ready)
+			case message.Call != nil:
+				if err := v.call(message.Call); err != nil {
+					v.fail(err)
+					return
+				}
+			case message.Audio != nil:
+				err = v.audio(message.Audio)
+			case message.Speech != "" && v.outputText:
+				err = v.send(map[string]any{"serverContent": map[string]any{"outputTranscription": map[string]any{"text": message.Speech}}})
+			case message.User != "" && message.UserFinal && v.inputText:
+				err = v.send(map[string]any{"serverContent": map[string]any{"inputTranscription": map[string]any{"text": message.User}}})
+			case message.Clear:
+				v.mu.Lock()
+				v.talking = false
+				v.mu.Unlock()
+				v.quiet.Stop()
+				err = v.send(map[string]any{"serverContent": map[string]any{"interrupted": true}})
+			}
+			if err != nil {
+				v.fail(err)
+				return
+			}
 		}
-		if err != nil {
-			v.fail(err)
-			return
-		}
+		var err error
 		if raw, err = v.stream.Recv(); err != nil {
 			v.fail(err)
 			return
@@ -605,7 +673,7 @@ func (v *voiceSession) endTurn() {
 	}
 }
 
-// call 回复上游对 language_server 的调用：订阅会话状态回复空闲状态并保持，交给智能体的请求先以空回复结束再在后台生成，取消调用结束当前生成，其余调用以空回复结束
+// call 回复上游对 language_server 的调用：订阅会话状态回复空闲状态并保持，交给智能体的请求先以空回复结束再在后台生成，取消调用结束当前生成，获取模型配置回复本地目录编码的 CascadeModelConfigData，其余调用以空回复结束
 func (v *voiceSession) call(call *antigravity.VoiceCall) error {
 	if call.Cancel {
 		return nil
@@ -632,16 +700,23 @@ func (v *voiceSession) call(call *antigravity.VoiceCall) error {
 			v.turn.cancel()
 		}
 		v.mu.Unlock()
+	case antigravity.VoiceModelConfigs:
+		return v.reply(call.ID, v.session.ModelConfigs)
 	}
 	return v.finish(call.ID)
 }
 
-// finish 以空回复结束一次调用
-func (v *voiceSession) finish(call int64) error {
-	if err := v.stream.Send(antigravity.VoiceReplyMessage(call, []byte{}, false)); err != nil {
+// reply 以响应字节加空状态帧结束一次一元调用
+func (v *voiceSession) reply(call int64, response []byte) error {
+	if err := v.stream.Send(antigravity.VoiceReplyMessage(call, response, false)); err != nil {
 		return err
 	}
 	return v.stream.Send(antigravity.VoiceReplyMessage(call, nil, true))
+}
+
+// finish 以空回复结束一次调用
+func (v *voiceSession) finish(call int64) error {
+	return v.reply(call, []byte{})
 }
 
 // state 在会话状态订阅上推送一次状态
@@ -743,6 +818,9 @@ func (v *voiceSession) generate(ctx context.Context) (string, []json.RawMessage,
 		return "", nil, invalidLive("%s", err.Error())
 	}
 	request.AccountID = v.session.Account
+	request.Session = v.cascade
+	request.Cascade = v.cascade
+	request.Trajectory = v.trajectory
 	events, err := v.server.service.Generate(requestdb.WithTrace(ctx, nil), request)
 	if err != nil {
 		return "", nil, err
@@ -954,8 +1032,10 @@ func (v *voiceSession) pace() {
 			}
 		}
 		observer := v.observer
+		v.micSeq++
+		seq := v.micSeq
 		v.mu.Unlock()
-		if err := v.stream.Send(antigravity.VoiceMicMessage(frame)); err != nil {
+		if err := v.stream.Send(antigravity.VoiceMicMessageSeq(frame, seq)); err != nil {
 			v.fail(err)
 			return
 		}

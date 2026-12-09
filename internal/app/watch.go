@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,8 +44,10 @@ type account struct {
 	Error string `json:"error,omitempty"`
 	// VerifyURL 是上游要求验证账户时错误正文中的验证链接
 	VerifyURL string `json:"verify_url,omitempty"`
-	// Cooldown 是冷却中的额度组及其截止时间
+	// Cooldown 是可清除的冷却中的额度组及其截止时间
 	Cooldown map[string]time.Time `json:"cooldown,omitempty"`
+	// Exhausted 是额度用完的额度组及其恢复时间，不能清除
+	Exhausted map[string]time.Time `json:"exhausted,omitempty"`
 	// Quota 是最近一次读到的额度桶，账户出错或重新初始化后保留
 	Quota []quotaBucket `json:"quota"`
 	// QuotaAt 是 Quota 的读取时间，尚未读取时省略
@@ -78,21 +81,28 @@ type quotaBucket struct {
 	ResetTime         *time.Time `json:"reset_time,omitempty"`
 }
 
+// ageVerifyURL 是上游返回 RESTRICTED_AGE 且未附带链接时的官方年龄验证入口
+const ageVerifyURL = "https://myaccount.google.com/age-verification"
+
 // validationURL 匹配上游错误正文 ErrorInfo.metadata 中的 validation_url、违反条款时的 appeal_url 与不能使用的套餐的 validationUrl
 var validationURL = regexp.MustCompile(`"(?:validation_url|appeal_url|validationUrl)"\s*:\s*("(?:[^"\\]|\\.)*")`)
 
-// verifyURL 返回账户错误中上游给出的验证或申诉链接
+// verifyURL 返回账户错误中上游给出的验证或申诉链接；受年龄限制且上游未给出链接时回退到官方年龄验证页
 func verifyURL(message string) string {
-	match := validationURL.FindStringSubmatch(message)
-	if match == nil {
-		return ""
+	if match := validationURL.FindStringSubmatch(message); match != nil {
+		var link string
+		_ = json.Unmarshal([]byte(match[1]), &link)
+		if link != "" {
+			return link
+		}
 	}
-	var link string
-	_ = json.Unmarshal([]byte(match[1]), &link)
-	return link
+	if strings.Contains(message, "RESTRICTED_AGE") {
+		return ageVerifyURL
+	}
+	return ""
 }
 
-// watch 定期同步账户目录与读取账户状态，目录变化时后台刷新账户池，列表变化时推送 accounts 事件
+// watch 定期同步账户目录与读取账户状态，目录变化时后台刷新账户池，列表变化时推送 accounts 事件并调用 Deps.Accounts
 func (s *server) watch() {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -103,7 +113,9 @@ func (s *server) watch() {
 			slog.Info("账户目录已变化，刷新账户池", "source", "service")
 			s.refreshLater()
 		}
-		s.events.setAccounts(s.accounts())
+		if encoded := s.events.setAccounts(s.accounts()); encoded != nil && s.deps.Accounts != nil {
+			s.deps.Accounts(encoded)
+		}
 		select {
 		case <-ticker.C:
 		case <-s.ctx.Done():
@@ -253,8 +265,20 @@ func (s *server) account(status service.AccountStatus, now time.Time) account {
 			item.Cooldown[group] = until.UTC()
 		}
 	}
+	for group, until := range status.Exhausted {
+		if until.After(now) {
+			if item.Exhausted == nil {
+				item.Exhausted = map[string]time.Time{}
+			}
+			item.Exhausted[group] = until.UTC()
+		}
+	}
+	spent := item.Exhausted != nil
 	for _, group := range status.Quota {
 		for _, bucket := range group.Buckets {
+			if _, ok := item.Exhausted[antigravity.BucketGroup(bucket.BucketID)]; !ok {
+				spent = false
+			}
 			value := quotaBucket{BucketID: bucket.BucketID, Window: bucket.Window, RemainingFraction: bucket.RemainingFraction}
 			if reset, err := time.Parse(time.RFC3339, bucket.ResetTime); err == nil {
 				reset = reset.UTC()
@@ -270,7 +294,7 @@ func (s *server) account(status service.AccountStatus, now time.Time) account {
 		item.State = "error"
 	case !status.Ready:
 		item.State = "pending"
-	case item.Cooldown != nil:
+	case item.Cooldown != nil, spent:
 		item.State = "cooling"
 	default:
 		item.State = "ready"

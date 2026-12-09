@@ -57,7 +57,6 @@ func (s *server) respondBackground(w http.ResponseWriter, r *http.Request, reque
 	_ = http.NewResponseController(w).Flush()
 
 	compaction, err := s.compactOverThreshold(r.WithContext(ctx), &request, &prepared, id)
-	prepared.generate.Background = true
 	var events <-chan antigravity.Event
 	if err == nil {
 		events, err = s.generateResponses(ctx, request, &prepared)
@@ -108,7 +107,6 @@ func (s *server) streamBackground(w http.ResponseWriter, r *http.Request, reques
 
 	compaction, err := s.compactOverThreshold(r.WithContext(ctx), &request, &prepared, id)
 	prepared.stream = stream
-	prepared.generate.Background = true
 	var events <-chan antigravity.Event
 	if err == nil {
 		events, err = s.generateResponses(ctx, request, &prepared)

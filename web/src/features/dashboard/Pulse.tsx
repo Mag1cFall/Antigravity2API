@@ -207,8 +207,8 @@ function RequestsCell({ usage }: { usage: UsageReport | undefined }) {
       <dd className="text-2xl font-semibold">
         {totals ? formatNumber(totals.requests, locale) : '—'}
       </dd>
-      {totals && (
-        <dd className="text-xs text-foreground-muted">
+      <dd className="min-h-4 text-xs text-foreground-muted">
+        {totals && (
           <DotList
             items={[
               <span key="failed" className={totals.failed ? 'text-error-text' : undefined}>
@@ -217,28 +217,30 @@ function RequestsCell({ usage }: { usage: UsageReport | undefined }) {
               fill(m.costEstimate, { cost: formatCost(totals.cost_usd, locale) }),
             ]}
           />
-        </dd>
-      )}
-      {buckets.length > 0 && (
-        <dd
-          role="img"
-          aria-label={fill(m.requestsTrend, { peak: formatNumber(peak, locale) })}
-          className="flex min-h-8 flex-1 items-end gap-px"
-        >
-          {buckets.map((bucket) => (
-            <span
-              key={bucket.at}
-              className={
-                'min-w-px flex-1 rounded-t-sm ' + (bucket.failed ? 'bg-error' : 'bg-primary')
-              }
-              style={{
-                height: `${String(Math.max(bucket.requests ? 8 : 2, (bucket.requests / peak) * 100))}%`,
-                opacity: bucket.requests ? 1 : 0.25,
-              }}
-            />
-          ))}
-        </dd>
-      )}
+        )}
+      </dd>
+      <dd
+        role={buckets.length > 0 ? 'img' : undefined}
+        aria-label={
+          buckets.length > 0
+            ? fill(m.requestsTrend, { peak: formatNumber(peak, locale) })
+            : undefined
+        }
+        className="flex min-h-8 flex-1 items-end gap-px"
+      >
+        {buckets.map((bucket) => (
+          <span
+            key={bucket.at}
+            className={
+              'min-w-px flex-1 rounded-t-sm ' + (bucket.failed ? 'bg-error' : 'bg-primary')
+            }
+            style={{
+              height: `${String(Math.max(bucket.requests ? 8 : 2, (bucket.requests / peak) * 100))}%`,
+              opacity: bucket.requests ? 1 : 0.25,
+            }}
+          />
+        ))}
+      </dd>
     </>
   )
 }

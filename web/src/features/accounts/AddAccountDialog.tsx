@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react'
 import { ToggleGroup } from 'radix-ui'
-import { type ReactNode, type SyntheticEvent, useEffect, useState } from 'react'
+import { type ReactNode, type SyntheticEvent, useEffect, useRef, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { CopyButton } from '@/components/ui/copy-button'
@@ -23,7 +23,13 @@ import { Field } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { toast } from '@/components/ui/toast'
 import { keepAccounts, useImportAccounts } from '@/features/accounts/actions'
-import { accountsKey, loginFailuresKey, loginKey, loginsKey } from '@/features/accounts/queries'
+import {
+  accountsKey,
+  loginCompletedKey,
+  loginFailuresKey,
+  loginKey,
+  loginsKey,
+} from '@/features/accounts/queries'
 import { ImportAccountFiles } from '@/features/accounts/TransferDialog'
 import type { Login, Pairing } from '@/features/accounts/types'
 import { validProxy } from '@/features/settings/schema'
@@ -49,6 +55,16 @@ function dismissLoginFailure(client: QueryClient, id: string) {
     failures.filter((item) => item.id !== id),
   )
 }
+
+// dismissLoginCompleted 移除一次登录的完成任务行
+function dismissLoginCompleted(client: QueryClient, id: string) {
+  client.setQueryData<Login[]>(loginCompletedKey, (completed = []) =>
+    completed.filter((item) => item.id !== id),
+  )
+}
+
+// completedDismissMs 是成功登录任务行自动消失的时长
+const completedDismissMs = 12_000
 
 // LoginProgress 显示已生成的登录链接、等待状态、授权码输入与取消登录；关闭对话框后登录在后台继续
 function LoginProgress({ login, onRestart }: { login: Login; onRestart: () => void }) {
@@ -94,7 +110,7 @@ function LoginProgress({ login, onRestart }: { login: Login; onRestart: () => vo
 
   if (login.state === 'completed') {
     return (
-      <div className="flex flex-col items-center gap-3 py-6 text-center">
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 py-6 text-center">
         <span className="flex size-12 items-center justify-center rounded-lg bg-success-soft text-success-text">
           <CircleCheck size={20} aria-hidden />
         </span>
@@ -319,24 +335,35 @@ function ImportOfficial() {
   )
 }
 
-// AddAccountDialog 是添加账户的五种方式：登录 Google（浏览器登录、粘贴授权码、远程配对）与导入已登录的账户（本机官方客户端、账户文件）；trigger 是打开对话框的按钮，method 是打开时选中的方式；给出 resume 时对话框创建即打开并续接这次登录，登录结束后显示结果直到关闭
+// AddAccountDialog 是添加账户的五种方式：登录 Google（浏览器登录、粘贴授权码、远程配对）与导入已登录的账户（本机官方客户端、账户文件）；trigger 是打开对话框的按钮，method 是打开时选中的方式；给出 resume 时对话框创建即打开并续接这次登录，登录结束后显示结果直到关闭；支持受控 open/onOpenChange 以便触发按钮消失后对话框仍保持打开
 export function AddAccountDialog({
   trigger,
   method,
   resume,
+  open: controlledOpen,
+  onOpenChange,
 }: {
   trigger?: ReactNode
   method?: Method
   resume?: Login
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
 }) {
   const m = useMessages('accounts')
   const app = useMessages('app')
   const text = useMethodText()
   const client = useQueryClient()
-  const [open, setOpen] = useState(resume !== undefined)
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(resume !== undefined)
+  const open = controlledOpen ?? uncontrolledOpen
+  const setOpen = (next: boolean) => {
+    if (controlledOpen === undefined) setUncontrolledOpen(next)
+    onOpenChange?.(next)
+  }
   const [chosen, setChosen] = useState<Method | undefined>(resume?.mode)
   const [loginId, setLoginId] = useState(resume?.id)
   const [proxyValue, setProxyValue] = useState('')
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const [lockedHeight, setLockedHeight] = useState<number>()
   const proxy = proxyValue.trim()
   const proxyValid = proxy === 'direct' || validProxy(proxy)
   const current = chosen ?? method ?? preferredMethod()
@@ -348,28 +375,68 @@ export function AddAccountDialog({
       setLoginId(login.id)
     },
   })
+  const [prevControlledOpen, setPrevControlledOpen] = useState(controlledOpen)
+  if (controlledOpen !== prevControlledOpen) {
+    setPrevControlledOpen(controlledOpen)
+    if (controlledOpen && !resume) {
+      setLoginId(undefined)
+      setLockedHeight(undefined)
+      setChosen(undefined)
+    }
+  }
   const login = useQuery({
     queryKey: loginKey(loginId),
     queryFn: () => client.getQueryData<Login>(loginKey(loginId)) ?? null,
     enabled: false,
     initialData: loginId === resume?.id ? resume : undefined,
   })
+  const completed = login.data?.state === 'completed'
+  const pendingLogin = login.data?.state === 'pending'
+  useEffect(() => {
+    if (!open || !pendingLogin) return
+    const node = bodyRef.current
+    if (!node) return
+    const update = () => {
+      const height = Math.round(node.getBoundingClientRect().height)
+      if (height > 0) setLockedHeight(height)
+    }
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(node)
+    return () => {
+      observer.disconnect()
+    }
+  }, [open, pendingLogin])
   const reset = () => {
-    if (loginId) dismissLoginFailure(client, loginId)
+    if (loginId) {
+      dismissLoginFailure(client, loginId)
+      dismissLoginCompleted(client, loginId)
+    }
     setLoginId(undefined)
+    setLockedHeight(undefined)
     create.reset()
   }
   const closeDialog = () => {
-    reset()
-    setChosen(undefined)
+    if (loginId && (login.data?.state === 'completed' || login.data?.state === 'failed')) {
+      dismissLoginFailure(client, loginId)
+      dismissLoginCompleted(client, loginId)
+    }
     setOpen(false)
   }
-  const completed = login.data?.state === 'completed'
+  const onOpen = () => {
+    if (!resume) {
+      setLoginId(undefined)
+      setLockedHeight(undefined)
+      create.reset()
+      setChosen(undefined)
+    }
+    setOpen(true)
+  }
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (next) setOpen(true)
+        if (next) onOpen()
         else closeDialog()
       }}
     >
@@ -379,12 +446,25 @@ export function AddAccountDialog({
         title={m.dialogTitle}
         closeLabel={app.closeDialog}
         footer={
-          <Button variant={completed ? 'primary' : 'secondary'} onClick={closeDialog}>
-            {completed ? m.done : m.close}
-          </Button>
+          completed ? (
+            <>
+              <Button onClick={reset}>{m.addAnother}</Button>
+              <Button variant="primary" onClick={closeDialog}>
+                {m.done}
+              </Button>
+            </>
+          ) : (
+            <Button variant="secondary" onClick={closeDialog}>
+              {m.close}
+            </Button>
+          )
         }
       >
-        <div className="flex flex-col gap-4">
+        <div
+          ref={bodyRef}
+          style={completed && lockedHeight ? { minHeight: lockedHeight } : undefined}
+          className="flex flex-col gap-4"
+        >
           {!completed && (
             <ToggleGroup.Root
               type="single"
@@ -507,12 +587,119 @@ export function AddAccountDialog({
   )
 }
 
-// LoginTasks 在账户页列出关闭对话框后仍在进行的登录（方式、剩余时间、继续与取消）与对话框关着时失败或到期的登录（失败原因，可关掉）；“继续”打开的对话框不随任务行消失
+// CompletedLoginRow 是后台登录完成后的任务行，12 秒后自动消失并显示剩余时间，悬停、聚焦或标签页隐藏时暂停倒计时
+function CompletedLoginRow({
+  login,
+  methodName,
+  onDismiss,
+}: {
+  login: Login
+  methodName: string
+  onDismiss: () => void
+}) {
+  const m = useMessages('accounts')
+  const app = useMessages('app')
+  const [paused, setPaused] = useState(false)
+  const [remainingMs, setRemainingMs] = useState(completedDismissMs)
+  const barRef = useRef<HTMLSpanElement>(null)
+  const animRef = useRef<Animation | null>(null)
+  const dismissRef = useRef(onDismiss)
+  useEffect(() => {
+    dismissRef.current = onDismiss
+  }, [onDismiss])
+
+  useEffect(() => {
+    const bar = barRef.current
+    if (!bar || typeof bar.animate !== 'function') return
+    const anim = bar.animate([{ transform: 'scaleX(1)' }, { transform: 'scaleX(0)' }], {
+      duration: completedDismissMs,
+      fill: 'forwards',
+      easing: 'linear',
+    })
+    animRef.current = anim
+    anim.onfinish = () => {
+      dismissRef.current()
+    }
+    return () => {
+      anim.cancel()
+      animRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    const sync = () => {
+      const anim = animRef.current
+      if (!anim) return
+      if (paused || document.hidden) anim.pause()
+      else anim.play()
+    }
+    sync()
+    document.addEventListener('visibilitychange', sync)
+    return () => {
+      document.removeEventListener('visibilitychange', sync)
+    }
+  }, [paused])
+
+  useEffect(() => {
+    if (paused) return
+    const timer = setInterval(() => {
+      const anim = animRef.current
+      if (!anim || document.hidden) return
+      const current = typeof anim.currentTime === 'number' ? anim.currentTime : 0
+      setRemainingMs(Math.max(0, completedDismissMs - current))
+    }, 250)
+    return () => {
+      clearInterval(timer)
+    }
+  }, [paused])
+
+  const seconds = Math.max(1, Math.ceil(remainingMs / 1000))
+  return (
+    // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
+    <li
+      role="status"
+      data-login-completed={login.id}
+      onMouseEnter={() => {
+        setPaused(true)
+      }}
+      onMouseLeave={() => {
+        setPaused(false)
+      }}
+      onFocus={() => {
+        setPaused(true)
+      }}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setPaused(false)
+      }}
+      className="relative flex items-center gap-3 overflow-hidden border-t border-border py-2 pr-2 pl-4 first:border-t-0"
+    >
+      <CircleCheck size={16} aria-hidden className="shrink-0 text-success-text" />
+      <span className="min-w-0 flex-1 text-sm break-words">
+        <span className="font-medium">{methodName}</span>
+        <span className="text-success-text">
+          {' · ' + fill(m.completed, { account: login.account ?? '' })}
+        </span>
+      </span>
+      <span className="shrink-0 text-xs text-foreground-muted tabular-nums">
+        {fill(m.autoDismissIn, { seconds })}
+      </span>
+      <Button size="sm" variant="ghost" aria-label={app.dismiss} onClick={onDismiss}>
+        <X size={16} aria-hidden />
+      </Button>
+      <span
+        ref={barRef}
+        aria-hidden
+        className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] origin-left bg-success/70"
+      />
+    </li>
+  )
+}
+
+// LoginTasks 在账户页列出关闭对话框后仍在进行的登录（方式、剩余时间、继续与取消）、后台完成的登录（自动消失并显示剩余时间）与失败或到期的登录（失败原因，可关掉）；“继续”打开的对话框不随任务行消失
 export function LoginTasks() {
   const m = useMessages('accounts')
   const app = useMessages('app')
   const text = useMethodText()
-  const now = useNow(1000)
   const client = useQueryClient()
   const [resumed, setResumed] = useState<{ login: Login; count: number }>()
   const logins = useQuery({ queryKey: loginsKey, queryFn: () => api<Login[]>('/api/logins') })
@@ -522,12 +709,20 @@ export function LoginTasks() {
       queryFn: () => client.getQueryData<Login[]>(loginFailuresKey) ?? [],
       staleTime: Number.POSITIVE_INFINITY,
     }).data ?? []
+  const completedList =
+    useQuery({
+      queryKey: loginCompletedKey,
+      queryFn: () => client.getQueryData<Login[]>(loginCompletedKey) ?? [],
+      staleTime: Number.POSITIVE_INFINITY,
+    }).data ?? []
+  const hasPending = (logins.data ?? []).some((login) => login.state === 'pending')
+  const now = useNow(1000, hasPending)
   const pending = (logins.data ?? []).filter(
     (login) => login.state === 'pending' && new Date(login.expires_at).getTime() > now.getTime(),
   )
   return (
     <>
-      {pending.length + failures.length > 0 && (
+      {pending.length + completedList.length + failures.length > 0 && (
         <ul
           aria-label={m.loginTasks}
           className="flex flex-col overflow-hidden rounded-md border border-border bg-surface"
@@ -567,6 +762,16 @@ export function LoginTasks() {
                 </Button>
               </span>
             </li>
+          ))}
+          {completedList.map((login) => (
+            <CompletedLoginRow
+              key={login.id}
+              login={login}
+              methodName={text.methods[login.mode][0]}
+              onDismiss={() => {
+                dismissLoginCompleted(client, login.id)
+              }}
+            />
           ))}
           {failures.map((login) => (
             <li

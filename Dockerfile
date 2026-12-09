@@ -7,7 +7,7 @@ COPY web/ ./
 COPY internal/i18n/messages/ /src/internal/i18n/messages/
 RUN pnpm run build
 
-FROM --platform=$BUILDPLATFORM golang:1.27-trixie AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.3-trixie AS build
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src
@@ -22,6 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /data
 ENV LISTEN=0.0.0.0:8017
 EXPOSE 8017
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s CMD ["antigravity2api", "health"]
 CMD ["antigravity2api", "serve"]
 
 FROM runtime AS release

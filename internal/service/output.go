@@ -81,15 +81,6 @@ func (o *output) process(event antigravity.Event) []antigravity.Event {
 	return out
 }
 
-// answerText 返回已转发回答的正文
-func (o *output) answerText() string {
-	var text strings.Builder
-	for _, part := range o.answer {
-		text.WriteString(part.Text)
-	}
-	return text.String()
-}
-
 // handle 返回单个上游事件处理后应转发的事件
 // 停止序列命中或约定不满足后置位 done 丢弃后续事件；命中停止序列而尚无用量时等到用量或结束再收尾
 func (o *output) handle(event antigravity.Event) []antigravity.Event {
@@ -251,13 +242,18 @@ func (r signatureRecord) origin(signature, origin string) {
 	}
 }
 
-// foreign 判断签名不能回放给 origin 对应的模型：Gemini 族请求中不是 Base64 文本的签名，以及会话中记为其他模型生成的签名；其余模型族接受任何签名
+// foreign 判断签名不能回放给 origin 对应的模型：会话中记为其他模型或模型族生成的签名不可跨模型回放；Gemini 族请求另拒绝非 Base64 文本的签名
 func (r signatureRecord) foreign(signature, origin string) bool {
-	if signature == "" || !strings.HasPrefix(origin, antigravity.ProviderGoogle) {
+	if signature == "" {
 		return false
 	}
-	recorded, ok := r.origins[signatureDigest(signature)]
-	return !base64Signature.MatchString(signature) || ok && recorded != origin
+	if recorded, ok := r.origins[signatureDigest(signature)]; ok && recorded != origin {
+		return true
+	}
+	if !strings.HasPrefix(origin, antigravity.ProviderGoogle) {
+		return false
+	}
+	return !base64Signature.MatchString(signature)
 }
 
 // signatureOrigin 返回签名来源的记法：Gemini 族为模型族与去掉思考档位的目录 ID（同一模型的各档位可互相回放签名，不同模型不能），其余为模型族

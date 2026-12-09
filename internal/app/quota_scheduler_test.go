@@ -106,3 +106,59 @@ func TestQuotaSchedulerShortIntervalSubMinuteStep(t *testing.T) {
 		t.Fatalf("got (%q, %v), want (\"b\", 0)", id, wait)
 	}
 }
+
+func TestQuotaSchedulerSkippedIdleAccountsPreserveStepAndHousekeep(t *testing.T) {
+	q := newQuotaScheduler()
+	accounts := []string{"idle", "a", "b"}
+	interval := 30 * time.Minute // 步长 10m
+	base := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+
+	// idle 跳过不占用步长，同一时刻立即调度下一个活动账户 a
+	id, wait := q.next(base, interval, accounts)
+	if id != "idle" || wait != 0 {
+		t.Fatalf("slot 0: got (%q, %v), want (\"idle\", 0)", id, wait)
+	}
+	q.markSkipped("idle", base)
+	if q.shouldHousekeep(base, interval, accounts) {
+		t.Fatalf("shouldHousekeep fired before all accounts visited")
+	}
+
+	id, wait = q.next(base, interval, accounts)
+	if id != "a" || wait != 0 {
+		t.Fatalf("after skip: got (%q, %v), want (\"a\", 0)", id, wait)
+	}
+	q.markRefreshed("a", base)
+
+	// a 刷新后，b 必须等待一个完整步长（10m）
+	if id, wait := q.next(base.Add(5*time.Minute), interval, accounts); id != "" || wait != quotaPollCap {
+		t.Fatalf("mid-step: got (%q, %v), want (\"\", %v)", id, wait, quotaPollCap)
+	}
+	t10 := base.Add(10 * time.Minute)
+	id, wait = q.next(t10, interval, accounts)
+	if id != "b" || wait != 0 {
+		t.Fatalf("at step: got (%q, %v), want (\"b\", 0)", id, wait)
+	}
+	q.markRefreshed("b", t10)
+	if !q.shouldHousekeep(t10, interval, accounts) {
+		t.Fatalf("shouldHousekeep did not fire after all accounts visited")
+	}
+
+	// 全部账户都空闲时，首轮跳过完所有账户仍触发一次 housekeep，之后按 interval 周期触发
+	qIdle := newQuotaScheduler()
+	for i, acc := range []string{"x", "y"} {
+		got, _ := qIdle.next(base, interval, []string{"x", "y"})
+		if got != acc {
+			t.Fatalf("idle round %d: got %q, want %q", i, got, acc)
+		}
+		qIdle.markSkipped(got, base)
+	}
+	if !qIdle.shouldHousekeep(base, interval, []string{"x", "y"}) {
+		t.Fatalf("all-idle round 1 should trigger housekeep")
+	}
+	if qIdle.shouldHousekeep(base.Add(29*time.Minute), interval, []string{"x", "y"}) {
+		t.Fatalf("housekeep triggered before interval")
+	}
+	if !qIdle.shouldHousekeep(base.Add(30*time.Minute), interval, []string{"x", "y"}) {
+		t.Fatalf("all-idle round 2 should trigger housekeep at interval")
+	}
+}

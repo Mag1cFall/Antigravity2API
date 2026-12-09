@@ -23,7 +23,8 @@ export function LoginPage() {
   const navigate = useNavigate()
   const [params] = useSearchParams()
   const session = useSession()
-  const next = params.get('next') ?? '/'
+  const rawNext = params.get('next') ?? '/'
+  const next = rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '/'
   const schema = z.object({
     username: z.string().trim().min(1, m.required),
     password: z.string().min(1, m.required),
@@ -37,7 +38,7 @@ export function LoginPage() {
       api<Session>('/api/session', { method: 'POST', json: credentials }),
     onSuccess: async (result) => {
       client.setQueryData(sessionKey, result)
-      await navigate(next.startsWith('/') ? next : '/', { replace: true })
+      await navigate(next, { replace: true })
     },
     onError: (error) => {
       const message =
@@ -47,6 +48,9 @@ export function LoginPage() {
             ? m.limited
             : fill(m.failed, { message: error.message })
       form.setError('root', { message })
+      if (error instanceof ApiError && error.status === 401) {
+        form.setFocus('password', { shouldSelect: true })
+      }
     },
   })
   if (session.isPending) return <Loading label={app.loading} />
@@ -63,7 +67,13 @@ export function LoginPage() {
           </div>
           {session.data?.enabled === false ? (
             <Callout tone="muted" role="status">
-              {m.disabled}
+              <div className="flex flex-col gap-2">
+                <p>{m.disabled}</p>
+                <p>{m.disabledDocker}</p>
+                <pre className="overflow-x-auto rounded-sm bg-muted px-3 py-2 font-mono text-xs select-all">
+                  {'ADMIN_AUTH_ENABLED=true\nADMIN_USERNAME=admin\nADMIN_PASSWORD=<password>'}
+                </pre>
+              </div>
             </Callout>
           ) : (
             <form
@@ -97,11 +107,12 @@ export function LoginPage() {
                   {...form.register('password')}
                 />
               </Field>
-              {errors.root && (
-                <p role="alert" className="text-sm text-error-text">
-                  {errors.root.message}
-                </p>
-              )}
+              <p
+                role={errors.root ? 'alert' : undefined}
+                className="min-h-[20px] text-sm text-error-text"
+              >
+                {errors.root?.message ?? ''}
+              </p>
               <Button type="submit" variant="primary" size="lg" loading={login.isPending}>
                 {m.submit}
               </Button>

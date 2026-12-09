@@ -21,11 +21,11 @@ import (
 	"github.com/Mag1cFall/Antigravity2API/internal/requestdb"
 )
 
-// stallThreshold 是排队、准备、首事件与事件流无进展多久后写第一条进度日志
-const stallThreshold = 15 * time.Second
+// stallThreshold 是排队、等待模型输出与流中沉默多久后写第一条进度日志
+var stallThreshold = 15 * time.Second
 
 // progressInterval 是等待超过 stallThreshold 后重复写进度日志的间隔
-const progressInterval = 30 * time.Second
+var progressInterval = 30 * time.Second
 
 // accountHeader 是公开请求指定处理账户的请求头，值为账户 ID
 const accountHeader = "X-Antigravity-Account-Id"
@@ -33,10 +33,37 @@ const accountHeader = "X-Antigravity-Account-Id"
 // activeKey 是 activeRequest 在 context 中的键
 type activeKey struct{}
 
+// scopeKey 是公开请求账户范围在 context 中的键，GET 与 POST 共用
+type scopeKey struct{}
+
+// accountScope 保存公开请求经 API key 绑定与请求头确定的账户范围
+type accountScope struct {
+	accounts []string
+	account  string
+}
+
 // recordingService 在公开协议调用生成时把响应 ID、公开模型与生成事件写入请求的 Trace
 type recordingService struct {
 	antigravity.Service
 	server *server
+}
+
+// Models 在请求带 API key 绑定账户或指定账户时返回这些可用账户合并后的模型目录
+func (service recordingService) Models(ctx context.Context) ([]antigravity.Model, error) {
+	scope, ok := ctx.Value(scopeKey{}).(accountScope)
+	if !ok {
+		if active, hasActive := ctx.Value(activeKey{}).(*activeRequest); hasActive {
+			scope, ok = accountScope{accounts: active.accounts, account: active.account}, true
+		}
+	}
+	if ok && (scope.account != "" || len(scope.accounts) > 0) {
+		if scoped, ok := service.Service.(interface {
+			ModelsFor(context.Context, string, []string) ([]antigravity.Model, error)
+		}); ok {
+			return scoped.ModelsFor(ctx, scope.account, scope.accounts)
+		}
+	}
+	return service.Service.Models(ctx)
 }
 
 // OpenLive 以请求 API key 绑定的账户与指定账户打开 Live 会话并记录会话开始
@@ -46,7 +73,10 @@ func (service recordingService) OpenLive(ctx context.Context, request antigravit
 		return nil, errors.New("Live sessions are not available")
 	}
 	active := ctx.Value(activeKey{}).(*activeRequest)
-	request.Accounts, request.AccountID = active.accounts, active.account
+	request.Accounts = active.accounts
+	if request.AccountID == "" {
+		request.AccountID = active.account
+	}
 	trace := requestdb.TraceFrom(ctx)
 	if trace.Begin("", request.Model) {
 		row := trace.Snapshot()
@@ -58,11 +88,24 @@ func (service recordingService) OpenLive(ctx context.Context, request antigravit
 	return session, err
 }
 
+// CountTokens 以请求 API key 绑定的账户与指定账户计数
+func (service recordingService) CountTokens(ctx context.Context, request antigravity.GenerateRequest) (int64, error) {
+	active := ctx.Value(activeKey{}).(*activeRequest)
+	request.Accounts = active.accounts
+	if request.AccountID == "" {
+		request.AccountID = active.account
+	}
+	return service.Service.CountTokens(ctx, request)
+}
+
 // Generate 记录首次生成，等待生成开始期间写进度日志，记下本次生成未能开始的错误或清除先前的错误，并经 relay 转发事件
 func (service recordingService) Generate(ctx context.Context, request antigravity.GenerateRequest) (<-chan antigravity.Event, error) {
 	trace := requestdb.TraceFrom(ctx)
 	active := ctx.Value(activeKey{}).(*activeRequest)
-	request.Accounts, request.AccountID = active.accounts, active.account
+	request.Accounts = active.accounts
+	if request.AccountID == "" {
+		request.AccountID = active.account
+	}
 	if trace.Begin(request.ID, request.Model) {
 		row := trace.Snapshot()
 		service.server.events.begin(row)
@@ -85,7 +128,7 @@ func (service recordingService) Generate(ctx context.Context, request antigravit
 	return observed, nil
 }
 
-// waitGenerate 调用 generate，等待达到 stallThreshold 时与之后每隔 progressInterval 写一条进度日志：尚未选定账户时为排队等待，已选定时为请求准备等待；写过进度日志且生成已开始时再写请求准备结束
+// waitGenerate 调用 generate，等待达到 stallThreshold 时与之后每隔 progressInterval 写一条进度日志：尚未选定账户时以 WARN 记排队等待，已选定时按正常思考等待以 INFO 记等待模型输出；写过进度日志且生成已开始时再写请求准备结束
 func waitGenerate(ctx context.Context, trace *requestdb.Trace, model string, generate func() (<-chan antigravity.Event, error)) (<-chan antigravity.Event, error) {
 	started := time.Now()
 	done := make(chan struct{})
@@ -105,7 +148,7 @@ func waitGenerate(ctx context.Context, trace *requestdb.Trace, model string, gen
 				if account := trace.Snapshot().Account; account == "" {
 					progress(ctx, trace, slog.LevelWarn, fmt.Sprintf("排队等待 | 已等待=%s | 模型=%s", waited, model))
 				} else {
-					progress(ctx, trace, slog.LevelWarn, fmt.Sprintf("请求准备等待 | 已等待=%s | 账户=%s | 模型=%s", waited, account, model))
+					progress(ctx, trace, slog.LevelInfo, fmt.Sprintf("等待模型输出 | 已等待=%s | 账户=%s | 模型=%s", waited, account, model))
 				}
 				timer.Reset(progressInterval)
 			}
@@ -119,7 +162,7 @@ func waitGenerate(ctx context.Context, trace *requestdb.Trace, model string, gen
 	return events, err
 }
 
-// relay 记录并转发生成事件，首个事件前与相邻两个事件之间无事件达到 stallThreshold 时写进度日志，之后每隔 progressInterval 再写一条，恢复后写恢复日志；客户端断开后继续排空上游事件以记下已知用量
+// relay 记录并转发生成事件，首个事件前与相邻两个事件之间无事件达到 stallThreshold 时按正常思考沉默以 INFO 写进度日志，之后每隔 progressInterval 再写一条，恢复输出后写继续输出日志；客户端断开后继续排空上游事件以记下已知用量
 func relay(ctx context.Context, trace *requestdb.Trace, model string, events <-chan antigravity.Event, observed chan<- antigravity.Event) {
 	started := time.Now()
 	timer := time.NewTimer(stallThreshold)
@@ -144,7 +187,7 @@ func relay(ctx context.Context, trace *requestdb.Trace, model string, events <-c
 			}
 			now := time.Now()
 			if stalled {
-				progress(ctx, trace, slog.LevelInfo, fmt.Sprintf("事件流恢复 | 模型=%s | 停顿=%s | 当前事件=%s", model, now.Sub(lastAt).Round(time.Millisecond), event.Kind))
+				progress(ctx, trace, slog.LevelInfo, fmt.Sprintf("模型继续输出 | 模型=%s | 等待=%s | 当前事件=%s", model, now.Sub(lastAt).Round(time.Millisecond), event.Kind))
 				stalled = false
 			} else if first {
 				progress(ctx, trace, slog.LevelDebug, fmt.Sprintf("上游首事件到达 | 模型=%s | 等待=%s | 事件=%s", model, now.Sub(started).Round(time.Millisecond), event.Kind))
@@ -164,11 +207,11 @@ func relay(ctx context.Context, trace *requestdb.Trace, model string, events <-c
 			}
 			stalled = true
 			waited := time.Since(lastAt).Round(time.Second)
-			message := fmt.Sprintf("事件流停顿 | 模型=%s | 已等待=%s | 最近事件=%s", model, waited, last)
+			message := fmt.Sprintf("等待模型继续输出 | 模型=%s | 已等待=%s | 最近事件=%s", model, waited, last)
 			if first {
 				message = fmt.Sprintf("上游首事件等待 | 模型=%s | 已等待=%s", model, waited)
 			}
-			progress(ctx, trace, slog.LevelWarn, message)
+			progress(ctx, trace, slog.LevelInfo, message)
 			timer.Reset(progressInterval)
 		}
 	}
@@ -221,7 +264,13 @@ func (s *server) recordPublic(next http.Handler) http.Handler {
 		if len(cfg.APIKeys) > 0 {
 			key, authorized = api.MatchedAPIKey(r, cfg.APIKeys)
 		}
-		if r.Method != http.MethodPost && !strings.HasPrefix(r.URL.Path, "/ws/") || !authorized {
+		if !authorized {
+			next.ServeHTTP(w, r)
+			return
+		}
+		scope := accountScope{accounts: cfg.APIKeyAccounts[key], account: strings.TrimSpace(r.Header.Get(accountHeader))}
+		r = r.WithContext(context.WithValue(r.Context(), scopeKey{}, scope))
+		if r.Method != http.MethodPost && !strings.HasPrefix(r.URL.Path, "/ws/") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -266,11 +315,12 @@ func (s *server) recordPublic(next http.Handler) http.Handler {
 		entry := trace.Finish(time.Now(), status, cause, errorMessage(writer.data, status), capture)
 		if capture {
 			entry.Body = &requestdb.Body{
-				Request: string(request.data), RequestSize: request.size,
-				Response: string(writer.data), ResponseSize: writer.size,
+				Request: requestdb.TrimBody(request.data, request.size), RequestSize: request.size,
+				Response: requestdb.TrimBody(writer.data, writer.size), ResponseSize: writer.size,
 			}
 		}
 		s.ledger.Record(entry)
+		markRecorded(r.Context())
 		s.events.end(id, entry.Row)
 		row := entry.Row
 		level, message := outcome(row.State)

@@ -2,15 +2,18 @@ package service
 
 import (
 	"cmp"
+	"context"
+	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Mag1cFall/Antigravity2API/internal/antigravity"
+	"github.com/Mag1cFall/Antigravity2API/internal/config"
 )
 
 var (
@@ -77,15 +80,134 @@ func (s *Service) resolve(name string, config antigravity.GenerationConfig) (ant
 		}
 	}
 	candidates = append(candidates, family)
-	for _, id := range candidates[1:] {
-		if model, ok := s.pool.Model(id); ok {
-			return model, nil
+	explicit := []string{name}
+	for _, level := range []string{implied, effortLevel(config)} {
+		if level != "" {
+			explicit = append(explicit, family+"-"+level, family+"-high")
 		}
+	}
+	hide := s.live.Load().HideModels
+	var skipped *antigravity.CatalogModel
+	for _, id := range candidates[1:] {
+		model, ok := s.pool.Model(id)
+		if !ok {
+			continue
+		}
+		if slices.Contains(hide, id) && !slices.Contains(explicit, id) {
+			if skipped == nil {
+				skipped = &model
+			}
+			continue
+		}
+		return model, nil
+	}
+	if skipped != nil {
+		return *skipped, nil
 	}
 	if reasons, states := s.pending(candidates); len(reasons) > 0 {
 		return antigravity.CatalogModel{}, &Error{Status: http.StatusServiceUnavailable, Message: fmt.Sprintf("模型 %s 所在的账户尚未就绪\n%s", name, strings.Join(reasons, "\n")), States: states}
 	}
 	return antigravity.CatalogModel{}, &Error{Status: http.StatusNotFound, Message: fmt.Sprintf("模型 %s 不在账户目录中", name)}
+}
+
+// requestModel 按 model 确定请求使用的模型，请求名或解析到的模型命中 HIDE_MODELS 时返回 404；额度预热不受 HIDE_MODELS 限制
+func (s *Service) requestModel(ctx context.Context, request antigravity.GenerateRequest) (antigravity.CatalogModel, error) {
+	model, err := s.catalogModel(ctx, request)
+	if id, ok := hidden(s.live.Load(), model, request.Model); err == nil && ok && !request.Internal {
+		return antigravity.CatalogModel{}, &Error{Status: http.StatusNotFound, Message: fmt.Sprintf("Model %s is hidden in settings", id)}
+	}
+	return model, err
+}
+
+// modelNames 返回规则匹配目录条目时检查的名字：客户端请求名（如 MODEL_MAPPING 别名）、条目 ID 与合并档位后的公开模型 ID，去掉 models/ 前缀与重复
+func modelNames(model antigravity.CatalogModel, names ...string) []string {
+	family, _ := familyOf(model)
+	var ids []string
+	for _, id := range append(slices.Clone(names), model.ID, family) {
+		if id = strings.TrimPrefix(id, "models/"); id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// hidden 返回 names 或目录条目命中 HIDE_MODELS 的模型 ID
+func hidden(cfg *config.Config, model antigravity.CatalogModel, names ...string) (string, bool) {
+	for _, id := range modelNames(model, names...) {
+		if slices.Contains(cfg.HideModels, id) {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// binding 返回 names 与目录条目在 MODEL_ACCOUNTS 中各自绑定的账户的交集，都没有绑定时 ok 为假
+func binding(cfg *config.Config, model antigravity.CatalogModel, names ...string) (accounts []string, ok bool) {
+	for _, id := range modelNames(model, names...) {
+		ids, found := cfg.ModelAccounts[id]
+		switch {
+		case !found:
+		case !ok:
+			accounts, ok = slices.Clone(ids), true
+		default:
+			accounts = slices.DeleteFunc(accounts, func(account string) bool { return !slices.Contains(ids, account) })
+		}
+	}
+	return accounts, ok
+}
+
+// usable 判断 MODEL_ACCOUNTS 是否允许模型使用 API key 可用的账户 keyAccounts 中的某个账户，keyAccounts 为空时可用全部账户
+func usable(cfg *config.Config, model antigravity.CatalogModel, keyAccounts []string, names ...string) bool {
+	accounts, ok := binding(cfg, model, names...)
+	return !ok || slices.ContainsFunc(accounts, func(id string) bool { return len(keyAccounts) == 0 || slices.Contains(keyAccounts, id) })
+}
+
+// bound 把 MODEL_ACCOUNTS 中请求名与模型（条目 ID 或公开模型 ID）绑定的账户的交集作为请求可用的账户，再与 API key 绑定的账户取交集；指定账户的请求不受绑定限制
+func bound(cfg *config.Config, request antigravity.GenerateRequest, model antigravity.CatalogModel) (antigravity.GenerateRequest, error) {
+	accounts, ok := binding(cfg, model, request.Model)
+	if !ok || request.AccountID != "" {
+		return request, nil
+	}
+	if len(accounts) == 0 {
+		return request, &Error{Status: http.StatusForbidden, Message: fmt.Sprintf("模型 %s 绑定的账户都不在该 API key 可用的账户中", model.ID)}
+	}
+	if len(request.Accounts) > 0 {
+		accounts = slices.DeleteFunc(slices.Clone(accounts), func(id string) bool { return !slices.Contains(request.Accounts, id) })
+		if len(accounts) == 0 {
+			return request, &Error{Status: http.StatusForbidden, Message: fmt.Sprintf("模型 %s 绑定的账户都不在该 API key 可用的账户中", model.ID)}
+		}
+	}
+	request.Accounts = accounts
+	return request, nil
+}
+
+// catalogModel 按 model 确定目录条目；模型名第一次不在任何账户目录时立即重读一次各就绪账户的目录再判定，同一模型名之后不再为它重读
+func (s *Service) catalogModel(ctx context.Context, request antigravity.GenerateRequest) (antigravity.CatalogModel, error) {
+	model, err := s.model(request)
+	var local *Error
+	if !errors.As(err, &local) || local.Status != http.StatusNotFound {
+		return model, err
+	}
+	s.mu.Lock()
+	if _, checked := s.catalogChecked[request.Model]; checked {
+		s.mu.Unlock()
+		return model, err
+	}
+	if s.catalogChecked == nil {
+		s.catalogChecked = map[string]struct{}{}
+	}
+	s.catalogChecked[request.Model] = struct{}{}
+	clients := make([]*antigravity.Client, 0, len(s.accounts))
+	for _, current := range s.accounts {
+		clients = append(clients, current.client)
+	}
+	s.mu.Unlock()
+	var group sync.WaitGroup
+	for _, client := range clients {
+		group.Go(func() { client.FetchAvailableModels(ctx) })
+	}
+	group.Wait()
+	return s.model(request)
 }
 
 // pending 返回上一次目录中含 ids 之一的未就绪已启用账户的原因与英文状态，初始化未结束的账户原因为初始化中
@@ -160,8 +282,8 @@ func familyOf(entry antigravity.CatalogModel) (family, level string) {
 	return family, level
 }
 
-// aliases 把 MODEL_MAPPING 中目标可用的别名加入公开目录，字段取自目标模型，与目录 ID 同名的别名替换该条目；同名别名以先写的为准，与 resolve 一致
-func (s *Service) aliases(models []antigravity.Model) []antigravity.Model {
+// aliases 把 MODEL_MAPPING 中目标解析结果位于本次已过滤目录 available 内的别名加入公开目录，字段取自目标模型，与目录 ID 同名的别名替换该条目；同名别名以先写的为准，与 resolve 一致
+func (s *Service) aliases(models []antigravity.Model, available map[string]bool) []antigravity.Model {
 	index := make(map[string]int, len(models))
 	for i, model := range models {
 		index[model.ID] = i
@@ -173,7 +295,7 @@ func (s *Service) aliases(models []antigravity.Model) []antigravity.Model {
 		}
 		done[alias.Alias] = true
 		target, err := s.resolve(alias.Model, antigravity.GenerationConfig{})
-		if err != nil {
+		if err != nil || !available[target.ID] {
 			continue
 		}
 		model := target.Public()
@@ -188,9 +310,11 @@ func (s *Service) aliases(models []antigravity.Model) []antigravity.Model {
 	return models
 }
 
-// ModelAccounts 返回各模型可调度到的就绪账户数，键为公开模型 ID、目录条目 ID 与 MODEL_MAPPING 别名，别名（含与目录 ID 同名的别名）取其目标解析到的目录条目的值
+// ModelAccounts 返回各模型可调度到的就绪账户数（MODEL_ACCOUNTS 绑定了账户的模型只计绑定的账户，别名另与别名自己的绑定取交集），键为公开模型 ID、目录条目 ID 与 MODEL_MAPPING 别名，别名（含与目录 ID 同名的别名）取其目标解析到的目录条目
 func (s *Service) ModelAccounts() map[string]int {
-	counts := make(map[string]int)
+	cfg := s.live.Load()
+	holders := make(map[string][]string)
+	entries := make(map[string]antigravity.CatalogModel)
 	s.mu.Lock()
 	for id, models := range s.catalogs {
 		if _, ready := s.pool.Status(id); !ready {
@@ -198,25 +322,39 @@ func (s *Service) ModelAccounts() map[string]int {
 		}
 		ids := make(map[string]bool)
 		for _, model := range models {
-			ids[model.ID] = true
+			ids[model.ID], entries[model.ID] = true, model
 		}
 		for _, model := range public(models) {
 			ids[model.ID] = true
 		}
 		for model := range ids {
-			counts[model]++
+			holders[model] = append(holders[model], id)
 		}
 	}
 	s.mu.Unlock()
-	catalog := maps.Clone(counts)
+	// count 返回目录中有 target 的就绪账户里 MODEL_ACCOUNTS 允许的个数
+	count := func(target string, model antigravity.CatalogModel, names ...string) int {
+		accounts, ok := binding(cfg, model, names...)
+		n := 0
+		for _, id := range holders[target] {
+			if !ok || slices.Contains(accounts, id) {
+				n++
+			}
+		}
+		return n
+	}
+	counts := make(map[string]int, len(holders))
+	for model := range holders {
+		counts[model] = count(model, entries[model], model)
+	}
 	done := make(map[string]bool)
-	for _, alias := range s.live.Load().ModelMapping {
+	for _, alias := range cfg.ModelMapping {
 		if done[alias.Alias] {
 			continue
 		}
 		done[alias.Alias] = true
 		if target, err := s.resolve(alias.Model, antigravity.GenerationConfig{}); err == nil {
-			counts[alias.Alias] = catalog[target.ID]
+			counts[alias.Alias] = count(target.ID, target, alias.Alias)
 		}
 	}
 	return counts

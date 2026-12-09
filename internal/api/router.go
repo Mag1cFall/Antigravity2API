@@ -28,6 +28,8 @@ type Options struct {
 	MediaLinks func() (bool, string)
 	// WaitLaunch 在服务启动、还没有就绪账户期间等待，公开 API 请求经它等待后再处理
 	WaitLaunch func(context.Context)
+	// Proxy 为下载远程媒体使用的实时代理选择函数，为空时退回进程代理环境变量
+	Proxy antigravity.Proxy
 	// ResponseModes 返回当前的非流式保活与假流式设置
 	ResponseModes func() ResponseModes
 	// ResponseStates 与 InteractionStates 持久保存 Responses 与 Interactions 的续接节点，为空时只在内存中保存
@@ -121,7 +123,7 @@ func NewHandler(service antigravity.Service, options Options) http.Handler {
 	public.HandleFunc("/", writeRouteNotFound)
 
 	keys := options.APIKeys
-	handler := corsMiddleware(bodyLimitMiddleware(browserOriginMiddleware(keys, authMiddleware(keys, decodeMiddleware(waitLaunchMiddleware(options.WaitLaunch, withFiles(s.files, public)))))))
+	handler := corsMiddleware(bodyLimitMiddleware(browserOriginMiddleware(keys, authMiddleware(keys, decodeMiddleware(waitLaunchMiddleware(options.WaitLaunch, withRemoteMediaProxy(options.Proxy, withFiles(s.files, public))))))))
 	root := http.NewServeMux()
 	root.Handle("/v1/", handler)
 	root.Handle("/v1beta/", handler)

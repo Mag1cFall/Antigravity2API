@@ -1,11 +1,13 @@
 package antigravity
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -90,11 +92,31 @@ func (t retryTransport) RoundTrip(request *http.Request) (*http.Response, error)
 
 // LoginBrowser 在本机回环端口等待授权回调，open 负责打开授权链接，授权码经 proxy 换取 token
 func LoginBrowser(ctx context.Context, proxy Proxy, open func(url string) error) (*oauth2.Token, error) {
-	return loginLoopback(ctx, OAuthConfig, proxy, open, oauth2.ApprovalForce)
+	return loginLoopback(ctx, OAuthConfig, proxy, open, nil, oauth2.SetAuthURLParam("prompt", "consent"))
 }
 
-// loginLoopback 在本机回环端口等待授权回调并换取 token，extra 附加到授权链接参数
-func loginLoopback(ctx context.Context, config oauth2.Config, proxy Proxy, open func(url string) error, extra ...oauth2.AuthCodeOption) (*oauth2.Token, error) {
+// LoginBrowserOrPaste 与 LoginBrowser 相同，另从 pasted 接收用户粘贴的回调地址或授权码，回调与粘贴先到的生效
+func LoginBrowserOrPaste(ctx context.Context, proxy Proxy, open func(url string) error, pasted <-chan string) (*oauth2.Token, error) {
+	return loginLoopback(ctx, OAuthConfig, proxy, open, pasted, oauth2.SetAuthURLParam("prompt", "consent"))
+}
+
+// ReadPasted 从 input 读到第一个非空行并送入 pasted，输入结束时返回
+func ReadPasted(input io.Reader, pasted chan<- string) {
+	reader := bufio.NewReader(input)
+	for {
+		line, err := reader.ReadString('\n')
+		if strings.TrimSpace(line) != "" {
+			pasted <- line
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// loginLoopback 在本机回环端口等待授权回调并换取 token，pasted 不为 nil 时同时接收粘贴的回调地址或授权码，此时 open 失败不结束登录；extra 附加到授权链接参数
+func loginLoopback(ctx context.Context, config oauth2.Config, proxy Proxy, open func(url string) error, pasted <-chan string, extra ...oauth2.AuthCodeOption) (*oauth2.Token, error) {
 	listener, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
 		return nil, err
@@ -108,7 +130,7 @@ func loginLoopback(ctx context.Context, config oauth2.Config, proxy Proxy, open 
 	go server.Serve(listener)
 	defer server.Close()
 	options := append([]oauth2.AuthCodeOption{oauth2.AccessTypeOffline, oauth2.S256ChallengeOption(verifier)}, extra...)
-	if err := open(config.AuthCodeURL(state, options...)); err != nil {
+	if err := open(config.AuthCodeURL(state, options...)); err != nil && pasted == nil {
 		return nil, err
 	}
 	select {
@@ -117,6 +139,12 @@ func loginLoopback(ctx context.Context, config oauth2.Config, proxy Proxy, open 
 			return nil, result.err
 		}
 		return config.Exchange(exchangeContext(ctx, proxy), result.code, oauth2.VerifierOption(verifier))
+	case value := <-pasted:
+		code := pastedCode(value)
+		if code == "" {
+			return nil, errors.New("授权码为空")
+		}
+		return config.Exchange(exchangeContext(ctx, proxy), code, oauth2.VerifierOption(verifier))
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -154,7 +182,7 @@ func LoginTerminal(ctx context.Context, proxy Proxy, prompt func(url string) (st
 	config := OAuthConfig
 	config.RedirectURL = terminalRedirectURL
 	verifier := oauth2.GenerateVerifier()
-	pasted, err := prompt(config.AuthCodeURL(randomState(), oauth2.AccessTypeOffline, oauth2.ApprovalForce, oauth2.S256ChallengeOption(verifier)))
+	pasted, err := prompt(config.AuthCodeURL(randomState(), oauth2.AccessTypeOffline, oauth2.SetAuthURLParam("prompt", "consent"), oauth2.S256ChallengeOption(verifier)))
 	if err != nil {
 		return nil, err
 	}
@@ -181,13 +209,24 @@ func pastedCode(value string) string {
 const refreshAhead = 300 * time.Second
 
 // TokenSource 是自动刷新的 token 源，access token 距到期不足 refreshAhead 时由下一次请求触发刷新，变化时调用 save 写回，可并发使用
+// 同一时刻需要刷新的调用方共用一次刷新（flight），调用方的 ctx 取消时立即返回，最后一个等待者离开时刷新随之取消
 type TokenSource struct {
-	ctx    context.Context
-	config oauth2.Config
-	save   func(*oauth2.Token) error
-	mu     sync.Mutex
-	source oauth2.TokenSource
-	token  *oauth2.Token
+	ctx     context.Context
+	config  oauth2.Config
+	save    func(*oauth2.Token) error
+	mu      sync.Mutex
+	token   *oauth2.Token
+	expired bool
+	flight  *tokenFlight
+}
+
+// tokenFlight 是一次进行中的刷新，waiters 为仍在等待它的调用方数
+type tokenFlight struct {
+	done    chan struct{}
+	token   *oauth2.Token
+	err     error
+	waiters int
+	cancel  context.CancelFunc
 }
 
 // NewTokenSource 以已保存的 token 创建自动刷新的 token 源
@@ -200,25 +239,38 @@ func NewTokenSource(token *oauth2.Token, method, provider string, proxy Proxy, s
 	case method == AuthMethodEnterprise:
 		config = OAuthConfigCloud
 	}
-	ctx := exchangeContext(context.Background(), proxy)
-	return &TokenSource{ctx: ctx, config: config, save: save, source: oauth2.ReuseTokenSourceWithExpiry(token, config.TokenSource(ctx, token), refreshAhead), token: token}
+	return &TokenSource{ctx: exchangeContext(context.Background(), proxy), config: config, save: save, token: token}
+}
+
+// contextTokenSource 表示支持随调用方 ctx 取消的 token 源
+type contextTokenSource interface {
+	TokenContext(context.Context) (*oauth2.Token, error)
+}
+
+// tokenContext 以调用方的 ctx 取得 access token，支持 TokenContext 时随 ctx 取消，否则调用 Token
+func tokenContext(ctx context.Context, source oauth2.TokenSource) (*oauth2.Token, error) {
+	if aware, ok := source.(contextTokenSource); ok {
+		return aware.TokenContext(ctx)
+	}
+	return source.Token()
 }
 
 // Token 返回有效的 access token，过期时刷新并写回
 func (s *TokenSource) Token() (*oauth2.Token, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	token, err := s.source.Token()
-	if err != nil {
+	return s.TokenContext(context.Background())
+}
+
+// TokenContext 返回有效的 access token，需要刷新时加入进行中的刷新或发起一次，ctx 取消时立即返回 ctx 的错误
+func (s *TokenSource) TokenContext(ctx context.Context) (*oauth2.Token, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if token.AccessToken != s.token.AccessToken {
-		if err := s.save(token); err != nil {
-			return nil, err
-		}
-		s.token = token
+	s.mu.Lock()
+	if token := s.token; !s.expired && token.AccessToken != "" && (token.Expiry.IsZero() || time.Until(token.Expiry) >= refreshAhead) {
+		s.mu.Unlock()
+		return token, nil
 	}
-	return token, nil
+	return s.join(ctx)
 }
 
 // Stale 判断 access token 是否已到刷新时机
@@ -228,35 +280,62 @@ func (s *TokenSource) Stale() bool {
 	return s.token.AccessToken == "" || time.Until(s.token.Expiry) < refreshAhead
 }
 
-// Refresh 不经缓存以 refresh token 换新 access token，写回并作为此后 Token 的结果；并发调用各自发出刷新请求
-func (s *TokenSource) Refresh() (*oauth2.Token, error) {
-	s.mu.Lock()
-	expired := &oauth2.Token{RefreshToken: s.token.RefreshToken}
-	s.mu.Unlock()
-	token, err := s.config.TokenSource(s.ctx, expired).Token()
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.save(token); err != nil {
-		return nil, err
-	}
-	s.token, s.source = token, oauth2.ReuseTokenSourceWithExpiry(token, s.config.TokenSource(s.ctx, token), refreshAhead)
-	return token, nil
-}
-
-// Expire 丢弃当前 access token，下一次 Token 以创建时选定的 OAuth 客户端用 refresh token 换新
+// Expire 丢弃当前 access token，下一次获取以创建时选定的 OAuth 客户端用 refresh token 换新
 func (s *TokenSource) Expire() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	expired := &oauth2.Token{RefreshToken: s.token.RefreshToken}
-	s.source = oauth2.ReuseTokenSourceWithExpiry(expired, s.config.TokenSource(s.ctx, expired), refreshAhead)
+	s.expired = true
 }
 
-// randomState 生成 16 字节的 state 参数
+// join 在持有 s.mu 时调用并释放它：加入进行中的刷新，没有时发起一次，等到刷新结束或 ctx 取消
+func (s *TokenSource) join(ctx context.Context) (*oauth2.Token, error) {
+	flight := s.flight
+	if flight == nil {
+		refresh, cancel := context.WithCancel(s.ctx)
+		flight = &tokenFlight{done: make(chan struct{}), cancel: cancel}
+		s.flight = flight
+		go s.run(refresh, flight, s.token.RefreshToken)
+	}
+	flight.waiters++
+	s.mu.Unlock()
+	select {
+	case <-flight.done:
+		return flight.token, flight.err
+	case <-ctx.Done():
+		s.mu.Lock()
+		flight.waiters--
+		if flight.waiters == 0 {
+			flight.cancel()
+		}
+		s.mu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+// run 以 refresh token 换新 access token，成功时写回并替换当前 token，结束后唤醒全部等待者
+func (s *TokenSource) run(ctx context.Context, flight *tokenFlight, refresh string) {
+	token, err := s.config.TokenSource(ctx, &oauth2.Token{RefreshToken: refresh}).Token()
+	s.mu.Lock()
+	if err == nil {
+		err = s.save(token)
+	}
+	if err == nil {
+		s.token, s.expired = token, false
+	} else {
+		token = nil
+	}
+	if s.flight == flight {
+		s.flight = nil
+	}
+	flight.token, flight.err = token, err
+	s.mu.Unlock()
+	flight.cancel()
+	close(flight.done)
+}
+
+// randomState 生成 32 字节的 state 参数，与官方 generateState 一致
 func randomState() string {
-	var buffer [16]byte
+	var buffer [32]byte
 	rand.Read(buffer[:])
 	return base64.RawURLEncoding.EncodeToString(buffer[:])
 }

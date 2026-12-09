@@ -1,0 +1,15 @@
+name: 只是想发Issue / Just an issue
+description: 不属于上面两类，想说什么都可以 / Anything else
+body:
+  - type: textarea
+    id: content
+    attributes:
+      label: 内容 / Details
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / Version
+      description: 管理端设置页“关于”中的版本号 / Shown under Settings → About in the admin UI
+      placeholder: v0.2.0

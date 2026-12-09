@@ -51,6 +51,7 @@ func (s *server) postWarmup(w http.ResponseWriter, r *http.Request) {
 	trace.Fail(err)
 	entry := trace.Finish(time.Now(), http.StatusOK, context.Cause(ctx), "", s.ledger.BodyCapture())
 	s.ledger.Record(entry)
+	markRecorded(r.Context())
 	s.events.end(id, entry.Row)
 	after, _ := s.findAccount(input.Account)
 	result := warmupResult{

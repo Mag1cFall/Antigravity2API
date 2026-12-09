@@ -15,12 +15,14 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { type ReactNode, useEffect, useState, useSyncExternalStore } from 'react'
+import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Link, NavLink, useLocation, useNavigate } from 'react-router'
 
 import { lastLocation } from '@/app/remember'
+import { prefetchRoute } from '@/app/routes'
 import logo from '@/assets/logo.png'
 import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent } from '@/components/ui/dialog'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -31,6 +33,7 @@ import {
 import { Indicator } from '@/components/ui/indicator'
 import { Tooltip } from '@/components/ui/tooltip'
 import { sessionKey, useSession } from '@/features/service/queries'
+import { discardSettings, useSettingsDirty } from '@/features/settings/dirty'
 import { api } from '@/lib/api'
 import { isDesktop, maximisedEvent, windowControl } from '@/lib/desktop'
 import { type Locale } from '@/lib/format'
@@ -51,6 +54,22 @@ const roundButton =
 // MainNav 是居中的等宽胶囊导航，当前页的深色胶囊滑到该项，各项回到该页上次的子页面与查询参数；compact 用于窄屏顶栏下方每行三项的两行
 function MainNav({ items, label, compact }: { items: NavItem[]; label: string; compact: boolean }) {
   const location = useLocation()
+  const hoverTimer = useRef<number | undefined>(undefined)
+  useEffect(
+    () => () => {
+      window.clearTimeout(hoverTimer.current)
+    },
+    [],
+  )
+  const schedulePrefetch = (to: string) => {
+    window.clearTimeout(hoverTimer.current)
+    hoverTimer.current = window.setTimeout(() => {
+      prefetchRoute(to)
+    }, 120)
+  }
+  const cancelPrefetch = () => {
+    window.clearTimeout(hoverTimer.current)
+  }
   return (
     <nav
       aria-label={label}
@@ -63,25 +82,35 @@ function MainNav({ items, label, compact }: { items: NavItem[]; label: string; c
           (compact ? 'grid-cols-3 rounded-[20px]' : 'w-max auto-cols-fr grid-flow-col rounded-full')
         }
       >
-        {items.map((item) => (
-          <li key={item.to} className="flex">
-            <NavLink
-              to={lastLocation(item.to, item.to === '/', location)}
-              end={item.to === '/'}
-              className={
-                'relative flex h-control-sm w-full items-center justify-center gap-2 rounded-full text-sm font-medium whitespace-nowrap text-foreground-muted transition-colors duration-200 ease-out no-drag hover:text-foreground not-aria-[current=page]:hover:bg-muted aria-[current=page]:text-surface pointer-coarse:h-touch ' +
-                (compact ? 'px-2' : 'px-4 max-lg:px-3')
-              }
-            >
-              <item.icon
-                size={16}
-                aria-hidden
-                className={'shrink-0 ' + (compact ? '' : 'max-xl:hidden')}
-              />
-              {item.label}
-            </NavLink>
-          </li>
-        ))}
+        {items.map((item) => {
+          const dest = lastLocation(item.to, item.to === '/', location)
+          return (
+            <li key={item.to} className="flex">
+              <NavLink
+                to={dest}
+                end={item.to === '/'}
+                onPointerEnter={() => {
+                  schedulePrefetch(dest)
+                }}
+                onPointerLeave={cancelPrefetch}
+                onFocus={() => {
+                  prefetchRoute(dest)
+                }}
+                className={
+                  'relative flex h-control-sm w-full items-center justify-center gap-2 rounded-full text-sm font-medium whitespace-nowrap text-foreground-muted transition-colors duration-200 ease-out no-drag hover:text-foreground not-aria-[current=page]:hover:bg-muted aria-[current=page]:text-surface pointer-coarse:h-touch ' +
+                  (compact ? 'px-2' : 'px-4 max-lg:px-3')
+                }
+              >
+                <item.icon
+                  size={16}
+                  aria-hidden
+                  className={'shrink-0 ' + (compact ? '' : 'max-xl:hidden')}
+                />
+                {item.label}
+              </NavLink>
+            </li>
+          )
+        })}
       </ul>
     </nav>
   )
@@ -158,8 +187,11 @@ function WindowControls() {
 // Header 是顶栏：左侧标志，居中胶囊导航，右侧语言与配色，桌面窗口中整条可拖动并带窗口按钮；minimal 时不显示导航
 export function Header({ minimal = false }: { minimal?: boolean }) {
   const m = useMessages('app')
+  const settingsText = useMessages('settings')
   const { locale, setLocale } = useI18n()
   const theme = useSyncExternalStore(subscribeTheme, currentTheme)
+  const settingsDirty = useSettingsDirty()
+  const [confirmLogout, setConfirmLogout] = useState(false)
   const client = useQueryClient()
   const navigate = useNavigate()
   const session = useSession()
@@ -263,12 +295,49 @@ export function Header({ minimal = false }: { minimal?: boolean }) {
                 aria-label={m.logout}
                 className={roundButton}
                 onClick={() => {
+                  if (settingsDirty) {
+                    setConfirmLogout(true)
+                    return
+                  }
                   logout.mutate()
                 }}
               >
                 <LogOut size={18} aria-hidden />
               </Button>
             </Tooltip>
+          )}
+          {canLogout && (
+            <Dialog open={confirmLogout} onOpenChange={setConfirmLogout}>
+              <DialogContent
+                title={settingsText.leaveTitle}
+                description={settingsText.leaveDescription}
+                closeLabel={m.closeDialog}
+                footer={
+                  <>
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        setConfirmLogout(false)
+                      }}
+                    >
+                      {settingsText.leaveStay}
+                    </Button>
+                    <Button
+                      variant="primary"
+                      onClick={() => {
+                        setConfirmLogout(false)
+                        discardSettings()
+                        logout.mutate()
+                      }}
+                    >
+                      {settingsText.leaveDiscard}
+                    </Button>
+                  </>
+                }
+              >
+                <p className="text-sm text-foreground-muted">{settingsText.leaveHint}</p>
+              </DialogContent>
+            </Dialog>
           )}
           {isDesktop && <WindowControls />}
         </div>

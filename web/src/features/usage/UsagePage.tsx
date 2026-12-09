@@ -79,19 +79,23 @@ function TrendCard({ data, onZoom }: { data: UsageReport; onZoom: (range: Custom
 const filterDimensions = ['model', 'account', 'api_key'] as const
 type FilterDimension = (typeof filterDimensions)[number]
 
-// FilterMenu 是一个维度的多选筛选，候选来自报告中这段时间出现过的取值，空值显示为“（无）”
+// FilterMenu 是一个维度的多选筛选，候选来自报告中这段时间出现过的取值，空值按维度显示对应文案（如“无账户”）
 function FilterMenu({
   label,
   options,
   selected,
   onChange,
   format,
+  emptyLabel,
+  emptyHint,
 }: {
   label: string
   options: string[]
   selected: string[]
   onChange: (values: string[]) => void
   format: (value: string) => string
+  emptyLabel: string
+  emptyHint?: string | undefined
 }) {
   const m = useMessages('usage')
   const values = [...new Set([...selected, ...options])]
@@ -123,7 +127,15 @@ function FilterMenu({
                 onChange(checked ? [...selected, value] : selected.filter((item) => item !== value))
               }}
             >
-              <span className="font-mono text-xs">{value ? format(value) : m.none}</span>
+              {value ? (
+                <span className="font-mono text-xs">{format(value)}</span>
+              ) : emptyHint ? (
+                <Tooltip label={emptyHint}>
+                  <span className="text-xs text-foreground-muted">{emptyLabel}</span>
+                </Tooltip>
+              ) : (
+                <span className="text-xs text-foreground-muted">{emptyLabel}</span>
+              )}
             </DropdownMenuCheckboxItem>
           ))
         )}
@@ -188,6 +200,8 @@ export function UsagePage() {
             options={usage.data?.options[dimension] ?? []}
             selected={filters[dimension]}
             format={dimension === 'api_key' ? keyName : (value: string) => value}
+            emptyLabel={dimension === 'account' ? m.noAccount : m.none}
+            emptyHint={dimension === 'account' ? m.noAccountHint : undefined}
             onChange={(values) => {
               setParams(
                 (current) => {
@@ -278,189 +292,212 @@ export function UsagePage() {
           .map((bucket) => ({ ...bucket, key: dayFormat.format(new Date(bucket.at)) }))
           .reverse()
       : (data.groups[grouping] ?? [])
+  const stale = usage.isFetching && usage.isPlaceholderData
   const previous = data.previous.requests
   const change = previous ? (totals.requests - previous) / previous : undefined
   return (
     <>
       {header}
-      <StatCards
-        items={[
-          {
-            key: 'requests',
-            label: m.requests,
-            value: formatNumber(totals.requests, locale),
-            detail: dots(
-              fill(m.requestsDetail, {
-                succeeded: formatNumber(totals.succeeded, locale),
-                failed: formatNumber(totals.failed, locale),
-                limited: formatNumber(totals.rate_limited, locale),
-              }),
-              change === undefined
-                ? ''
-                : fill(m.change, {
-                    change: (change > 0 ? '+' : '') + formatPercent(change, locale),
-                  }),
-            ),
-          },
-          {
-            key: 'cache',
-            label: m.cacheRate,
-            value: formatPercent(cacheRate(totals), locale),
-            detail: [
-              fill(m.cacheDetail, {
-                cached: formatCompact(totals.cached_tokens, locale),
-                input: formatCompact(totals.input_tokens, locale),
-              }),
-            ],
-          },
-          {
-            key: 'tokens',
-            label: m.tokens,
-            value: formatCompact(totals.total_tokens, locale),
-            detail: dots(
-              fill(m.tokensDetail, {
-                reasoning: formatCompact(totals.reasoning_tokens, locale),
-                reply: formatCompact(totals.reply_tokens, locale),
-              }),
-            ),
-          },
-          {
-            key: 'latency',
-            label: m.latency,
-            value: formatDuration(totals.duration.p50_ms, locale),
-            detail: dots(
-              fill(m.latencyDetail, {
-                p95: formatDuration(totals.duration.p95_ms, locale),
-                first: formatDuration(totals.first_event.p50_ms, locale),
-              }),
-            ),
-          },
-          {
-            key: 'cost',
-            label: m.cost,
-            value: formatCost(totals.cost_usd, locale),
-            detail: [
-              totals.unpriced
-                ? fill(m.unpriced, { count: formatNumber(totals.unpriced, locale) })
-                : m.costDetail,
-            ],
-          },
-        ]}
-      />
-      {grouping !== 'day' && <TrendCard data={data} onZoom={zoom} />}
-      <Card>
-        <CardToolbar>
-          <h2 className="text-md font-semibold">{m.breakdown}</h2>
-          <Segmented
-            label={m.groupBy}
-            value={grouping}
-            onValueChange={(value) => {
-              update({ by: value })
-            }}
-            options={groupings.map((value) => ({ value, label: m[value] }))}
-          />
-        </CardToolbar>
-        <Table label={m.title} fixed stack minWidth={760}>
-          <colgroup>
-            <col />
-            <col className="w-[88px]" />
-            <col className="w-[120px]" />
-            <col className="w-[72px]" />
-            <col className="w-[72px] max-xl:hidden" />
-            <col className="w-[128px] max-xl:hidden" />
-            <col className="w-[96px] max-xl:hidden" />
-            <col className="w-[96px]" />
-            <col className="w-[80px] max-xl:hidden" />
-            <col className="w-[80px]" />
-            <col className="w-[104px]" />
-          </colgroup>
-          <thead>
-            <tr>
-              <Th>{m[grouping]}</Th>
-              <Th className="text-right">{m.requests}</Th>
-              <Th>{m.share}</Th>
-              <Th className="text-right">{m.failed}</Th>
-              <Th className="text-right max-xl:hidden">{m.limited}</Th>
-              <Th className="text-right max-xl:hidden">{m.cached}</Th>
-              <Th className="text-right max-xl:hidden">{m.reasoning}</Th>
-              <Th className="text-right">{m.reply}</Th>
-              <Th className="text-right max-xl:hidden">{m.p50}</Th>
-              <Th className="text-right">{m.p95}</Th>
-              <Th className="text-right">{m.cost}</Th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row) => (
-              <tr key={row.key}>
-                <Tooltip label={row.key}>
-                  <Td className="truncate font-mono text-xs max-sm:basis-full">
-                    {row.key ? (grouping === 'api_key' ? keyName(row.key) : row.key) : m.none}
-                  </Td>
-                </Tooltip>
-                <Td label={m.requests} className={'text-right max-sm:text-left ' + stackThird}>
-                  {formatNumber(row.requests, locale)}
-                </Td>
-                <Td label={m.share} className={stackTwoThirds}>
-                  <Meter
-                    value={row.requests / totals.requests}
-                    tone="info"
-                    label={m.share + ' ' + formatPercent(row.requests / totals.requests, locale)}
-                  />
-                </Td>
-                <Td
-                  label={m.failed}
-                  className={
-                    'text-right max-sm:text-left ' +
-                    stackThird +
-                    (row.failed ? ' text-error-text' : '')
-                  }
-                >
-                  {formatNumber(row.failed, locale)}
-                </Td>
-                <Td
-                  className={
-                    'text-right max-xl:hidden ' + (row.rate_limited ? 'text-warning-text' : '')
-                  }
-                >
-                  {formatNumber(row.rate_limited, locale)}
-                </Td>
-                <Td className="text-right whitespace-nowrap max-xl:hidden">
-                  {formatCompact(row.cached_tokens, locale)}
-                  <span className="text-foreground-muted">
-                    {' · ' + formatPercent(cacheRate(row), locale)}
-                  </span>
-                </Td>
-                <Td className="text-right max-xl:hidden">
-                  {formatCompact(row.reasoning_tokens, locale)}
-                </Td>
-                <Td label={m.reply} className={'text-right max-sm:text-left ' + stackThird}>
-                  {formatCompact(row.reply_tokens, locale)}
-                </Td>
-                <Td className="text-right whitespace-nowrap max-xl:hidden">
-                  {formatDuration(row.duration.p50_ms, locale)}
-                </Td>
-                <Td
-                  label={m.p95}
-                  className={'text-right whitespace-nowrap max-sm:text-left ' + stackThird}
-                >
-                  {formatDuration(row.duration.p95_ms, locale)}
-                </Td>
-                <Td
-                  label={m.cost}
-                  className={'text-right whitespace-nowrap max-sm:text-left ' + stackThird}
-                >
-                  {formatCost(row.cost_usd, locale)}
-                  {row.unpriced > 0 && (
-                    <div className="text-xs text-foreground-muted">
-                      {fill(m.unpricedShort, { count: formatNumber(row.unpriced, locale) })}
-                    </div>
-                  )}
-                </Td>
+      <div
+        aria-busy={stale || undefined}
+        className={'flex flex-col gap-4 transition-opacity ' + (stale ? 'opacity-55' : '')}
+      >
+        <StatCards
+          items={[
+            {
+              key: 'requests',
+              label: m.requests,
+              value: formatNumber(totals.requests, locale),
+              detail: dots(
+                fill(m.requestsDetail, {
+                  succeeded: formatNumber(totals.succeeded, locale),
+                  failed: formatNumber(totals.failed, locale),
+                  limited: formatNumber(totals.rate_limited, locale),
+                }),
+                change === undefined
+                  ? ''
+                  : fill(m.change, {
+                      change: (change > 0 ? '+' : '') + formatPercent(change, locale),
+                    }),
+              ),
+            },
+            {
+              key: 'cache',
+              label: m.cacheRate,
+              value: formatPercent(cacheRate(totals), locale),
+              detail: [
+                fill(m.cacheDetail, {
+                  cached: formatCompact(totals.cached_tokens, locale),
+                  input: formatCompact(totals.input_tokens, locale),
+                }),
+              ],
+            },
+            {
+              key: 'tokens',
+              label: m.tokens,
+              value: formatCompact(totals.total_tokens, locale),
+              detail: dots(
+                fill(m.tokensDetail, {
+                  reasoning: formatCompact(totals.reasoning_tokens, locale),
+                  reply: formatCompact(totals.reply_tokens, locale),
+                }),
+              ),
+            },
+            {
+              key: 'latency',
+              label: m.latency,
+              value: formatDuration(totals.duration.p50_ms, locale),
+              detail: dots(
+                fill(m.latencyDetail, {
+                  p95: formatDuration(totals.duration.p95_ms, locale),
+                  first: formatDuration(totals.first_event.p50_ms, locale),
+                }),
+              ),
+            },
+            {
+              key: 'cost',
+              label: m.cost,
+              value: formatCost(totals.cost_usd, locale),
+              detail: [
+                totals.unpriced
+                  ? fill(m.unpriced, { count: formatNumber(totals.unpriced, locale) })
+                  : m.costDetail,
+              ],
+            },
+          ]}
+        />
+        {grouping !== 'day' && <TrendCard data={data} onZoom={zoom} />}
+        <Card>
+          <CardToolbar>
+            <h2 className="text-md font-semibold">{m.breakdown}</h2>
+            <Segmented
+              label={m.groupBy}
+              value={grouping}
+              onValueChange={(value) => {
+                update({ by: value })
+              }}
+              options={groupings.map((value) => ({ value, label: m[value] }))}
+            />
+          </CardToolbar>
+          <Table label={m.title} fixed stack minWidth={760}>
+            <colgroup>
+              <col />
+              <col className="w-[88px]" />
+              <col className="w-[120px]" />
+              <col className="w-[72px]" />
+              <col className="w-[72px] max-xl:hidden" />
+              <col className="w-[128px] max-xl:hidden" />
+              <col className="w-[96px] max-xl:hidden" />
+              <col className="w-[96px]" />
+              <col className="w-[80px] max-xl:hidden" />
+              <col className="w-[80px]" />
+              <col className="w-[104px]" />
+            </colgroup>
+            <thead>
+              <tr>
+                <Th>{m[grouping]}</Th>
+                <Th className="text-right">{m.requests}</Th>
+                <Th>{m.share}</Th>
+                <Th className="text-right">{m.failed}</Th>
+                <Th className="text-right max-xl:hidden">{m.limited}</Th>
+                <Th className="text-right max-xl:hidden">{m.cached}</Th>
+                <Th className="text-right max-xl:hidden">{m.reasoning}</Th>
+                <Th className="text-right">{m.reply}</Th>
+                <Th className="text-right max-xl:hidden">{m.p50}</Th>
+                <Th className="text-right">{m.p95}</Th>
+                <Th className="text-right">{m.cost}</Th>
               </tr>
-            ))}
-          </tbody>
-        </Table>
-      </Card>
+            </thead>
+            <tbody>
+              {rows.map((row) => {
+                const emptyAccount = !row.key && grouping === 'account'
+                const display = row.key
+                  ? grouping === 'api_key'
+                    ? keyName(row.key)
+                    : row.key
+                  : emptyAccount
+                    ? m.noAccount
+                    : m.none
+                return (
+                  <tr key={row.key}>
+                    <Tooltip label={emptyAccount ? m.noAccountHint : row.key || m.none}>
+                      <Td
+                        className={
+                          'truncate text-xs max-sm:basis-full ' +
+                          (row.key ? 'font-mono' : 'text-foreground-muted')
+                        }
+                      >
+                        {display}
+                      </Td>
+                    </Tooltip>
+                    <Td label={m.requests} className={'text-right max-sm:text-left ' + stackThird}>
+                      {formatNumber(row.requests, locale)}
+                    </Td>
+                    <Td label={m.share} className={stackTwoThirds}>
+                      <Meter
+                        value={row.requests / totals.requests}
+                        tone="info"
+                        label={
+                          m.share + ' ' + formatPercent(row.requests / totals.requests, locale)
+                        }
+                      />
+                    </Td>
+                    <Td
+                      label={m.failed}
+                      className={
+                        'text-right max-sm:text-left ' +
+                        stackThird +
+                        (row.failed ? ' text-error-text' : '')
+                      }
+                    >
+                      {formatNumber(row.failed, locale)}
+                    </Td>
+                    <Td
+                      className={
+                        'text-right max-xl:hidden ' + (row.rate_limited ? 'text-warning-text' : '')
+                      }
+                    >
+                      {formatNumber(row.rate_limited, locale)}
+                    </Td>
+                    <Td className="text-right whitespace-nowrap max-xl:hidden">
+                      {formatCompact(row.cached_tokens, locale)}
+                      <span className="text-foreground-muted">
+                        {' · ' + formatPercent(cacheRate(row), locale)}
+                      </span>
+                    </Td>
+                    <Td className="text-right max-xl:hidden">
+                      {formatCompact(row.reasoning_tokens, locale)}
+                    </Td>
+                    <Td label={m.reply} className={'text-right max-sm:text-left ' + stackThird}>
+                      {formatCompact(row.reply_tokens, locale)}
+                    </Td>
+                    <Td className="text-right whitespace-nowrap max-xl:hidden">
+                      {formatDuration(row.duration.p50_ms, locale)}
+                    </Td>
+                    <Td
+                      label={m.p95}
+                      className={'text-right whitespace-nowrap max-sm:text-left ' + stackThird}
+                    >
+                      {formatDuration(row.duration.p95_ms, locale)}
+                    </Td>
+                    <Td
+                      label={m.cost}
+                      className={'text-right whitespace-nowrap max-sm:text-left ' + stackThird}
+                    >
+                      {formatCost(row.cost_usd, locale)}
+                      {row.unpriced > 0 && (
+                        <div className="text-xs text-foreground-muted">
+                          {fill(m.unpricedShort, { count: formatNumber(row.unpriced, locale) })}
+                        </div>
+                      )}
+                    </Td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </Table>
+        </Card>
+      </div>
     </>
   )
 }

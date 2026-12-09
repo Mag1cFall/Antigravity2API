@@ -16,6 +16,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { ErrorState, Loading } from '@/components/ui/states'
 import { api } from '@/lib/api'
+import { isDesktop, pickFolder } from '@/lib/desktop'
 import { formatBytes } from '@/lib/format'
 import { fill, useI18n, useMessages } from '@/lib/i18n'
 
@@ -277,7 +278,7 @@ export function FileBrowserDialog({
   )
 }
 
-// DirectoryPicker 是“浏览”按钮与选择文件夹的对话框，从 value 或其最近的已存在上级目录开始
+// DirectoryPicker 是“浏览”按钮与选择文件夹的对话框，从 value 或其最近的已存在上级目录开始；桌面版用系统选择文件夹对话框
 export function DirectoryPicker({
   label,
   value,
@@ -294,7 +295,13 @@ export function DirectoryPicker({
       <Button
         className="shrink-0"
         onClick={() => {
-          setOpen(true)
+          if (!isDesktop) {
+            setOpen(true)
+            return
+          }
+          void pickFolder(fill(m.folderTitle, { name: label }), value).then((path) => {
+            if (path) onChoose(path)
+          })
         }}
       >
         <FolderOpen size={16} aria-hidden />

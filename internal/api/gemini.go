@@ -1175,10 +1175,34 @@ func geminiUsage(usage *antigravity.Usage) map[string]any {
 	return metadata
 }
 
+// geminiBareStreamError 判断客户端是否为只识别裸 JSON 流内错误的旧版 JS @google/genai（< 3.2）
+func geminiBareStreamError(r *http.Request) bool {
+	client := strings.Join(r.Header.Values("X-Goog-Api-Client"), " ")
+	if !strings.Contains(client, "google-genai-sdk/") {
+		client = r.Header.Get("User-Agent")
+	}
+	if !strings.Contains(client, "gl-node/") {
+		return false
+	}
+	_, rest, ok := strings.Cut(client, "google-genai-sdk/")
+	if !ok {
+		return false
+	}
+	version, _, _ := strings.Cut(rest, " ")
+	parts := strings.SplitN(version, ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	return err1 == nil && err2 == nil && (major < 3 || (major == 3 && minor < 2))
+}
+
 // streamGemini 按 SSE（alt=sse）或流式 JSON 数组输出 Gemini 候选增量块
 // 单候选与多候选的终止块与用量规则见 docs/protocol.md「响应格式」
 func (s *server) streamGemini(w http.ResponseWriter, r *http.Request, request antigravity.GenerateRequest, candidates *chatChoices, output geminiOutput) {
 	sse := r.URL.Query().Get("alt") == "sse"
+	bareError := sse && geminiBareStreamError(r)
 	if sse {
 		stream, err := openStream(w, geminiHeartbeat)
 		defer stream.stop()
@@ -1217,9 +1241,9 @@ func (s *server) streamGemini(w http.ResponseWriter, r *http.Request, request an
 		}
 		return http.NewResponseController(w).Flush()
 	}
-	// fail 写出流内错误：SSE 按官方 SDK 的解析方式写成不带 data: 前缀的整块 JSON，JSON 数组中写为一个元素
+	// fail 写出流内错误：SSE 默认写为标准 data: 帧，旧版 JS @google/genai（< 3.2）写为不带 data: 前缀的整块 JSON，JSON 数组中写为一个元素
 	fail := func(value map[string]any) error {
-		if !sse {
+		if !bareError {
 			return write(value)
 		}
 		writing.Lock()

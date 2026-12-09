@@ -18,8 +18,8 @@ import { useNow } from '@/lib/time'
 export function RunningRequests() {
   const m = useMessages('requests')
   const { locale } = useI18n()
-  const now = useNow(1000)
   const running = useRunning()
+  const now = useNow(1000, running.length > 0)
   const client = useQueryClient()
   const stages = requestStages(client.getQueryData<LogEntry[]>(logsKey) ?? [])
   const stop = useMutation({

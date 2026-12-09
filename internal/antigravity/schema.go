@@ -36,7 +36,7 @@ var schemaFormats = map[string][]string{
 }
 
 // schemaLossyFields 为上游 Schema 无法原样表达、出现时需在描述中附完整 Schema 的字段
-var schemaLossyFields = []string{"additionalProperties", "additionalItems", "prefixItems", "exclusiveMinimum", "propertyNames", "oneOf", "allOf", "not"}
+var schemaLossyFields = []string{"additionalItems", "prefixItems", "exclusiveMinimum", "exclusiveMaximum", "propertyNames", "oneOf", "allOf", "not"}
 
 // CleanFunctionDeclaration 把函数声明的 JSON Schema 投影为上游 parameters 接受的 Schema 子集并在 Schema 保留原始 JSON Schema，无法原样表达时在描述末尾附完整 JSON Schema
 func CleanFunctionDeclaration(declaration FunctionDeclaration) (FunctionDeclaration, error) {
@@ -122,7 +122,7 @@ func (p *schemaProjector) project(raw json.RawMessage) (map[string]any, error) {
 		"minimum": true, "maximum": true, "minLength": true, "maxLength": true,
 		"pattern": true, "example": true, "oneOf": true, "anyOf": true,
 		"allOf": true, "not": true, "propertyOrdering": true,
-		"$schema": true, "additionalProperties": true, "additionalItems": true, "default": true, "exclusiveMinimum": true,
+		"$schema": true, "additionalProperties": true, "additionalItems": true, "default": true, "exclusiveMinimum": true, "exclusiveMaximum": true,
 		"propertyNames": true, "prefixItems": true,
 	}
 	for name := range schema {
@@ -130,6 +130,12 @@ func (p *schemaProjector) project(raw json.RawMessage) (map[string]any, error) {
 			return nil, fmt.Errorf("schema 不支持字段 %s", name)
 		}
 		if slices.Contains(schemaLossyFields, name) {
+			p.lossy = true
+		}
+	}
+	if value, ok := schema["additionalProperties"]; ok {
+		trimmed := bytes.TrimSpace(value)
+		if !bytes.Equal(trimmed, []byte("true")) && !bytes.Equal(trimmed, []byte("false")) {
 			p.lossy = true
 		}
 	}
@@ -226,6 +232,31 @@ func (p *schemaProjector) project(raw json.RawMessage) (map[string]any, error) {
 				return nil, err
 			}
 			output[name] = number
+		}
+	}
+	for _, name := range []string{"exclusiveMinimum", "exclusiveMaximum"} {
+		value, ok := schema[name]
+		if !ok {
+			continue
+		}
+		number, err := schemaNumber(value, name)
+		if err != nil {
+			return nil, err
+		}
+		if output["type"] == "INTEGER" && math.Trunc(number) == number {
+			if name == "exclusiveMinimum" {
+				bound := number + 1
+				if existing, exists := output["minimum"].(float64); exists {
+					bound = max(existing, bound)
+				}
+				output["minimum"] = bound
+			} else {
+				bound := number - 1
+				if existing, exists := output["maximum"].(float64); exists {
+					bound = min(existing, bound)
+				}
+				output["maximum"] = bound
+			}
 		}
 	}
 	if value, ok := schema["pattern"]; ok {
@@ -880,7 +911,7 @@ func cleanSchemaInput(raw json.RawMessage, preserveCombinations bool) (json.RawM
 	if json.Unmarshal(raw, &schema) != nil || schema == nil {
 		return nil, fmt.Errorf("schema 必须是 JSON object 或 boolean")
 	}
-	for _, name := range []string{"type", "format", "description", "nullable", "enum", "items", "additionalItems", "prefixItems", "properties", "required", "minItems", "maxItems", "minProperties", "maxProperties", "minimum", "maximum", "minLength", "maxLength", "pattern", "oneOf", "anyOf", "allOf", "not", "propertyOrdering"} {
+	for _, name := range []string{"type", "format", "description", "nullable", "enum", "items", "additionalItems", "prefixItems", "properties", "required", "minItems", "maxItems", "minProperties", "maxProperties", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength", "pattern", "oneOf", "anyOf", "allOf", "not", "propertyOrdering"} {
 		if bytes.Equal(bytes.TrimSpace(schema[name]), []byte("null")) {
 			delete(schema, name)
 		}
@@ -1069,12 +1100,25 @@ func normalizeNullableVariants(schema map[string]json.RawMessage) error {
 	return nil
 }
 
-// normalizeConstAndMetadata 将字符串常量和说明字段转换为可发送结构，去掉 title、$id、$comment 与 deprecated
+// normalizeConstAndMetadata 将字符串常量和说明字段转换为可发送结构，去掉 title、$id、$comment、deprecated、readOnly、writeOnly、cache_control 与 ~standard，examples 首项映射为 example
 func normalizeConstAndMetadata(schema map[string]json.RawMessage) error {
 	delete(schema, "title")
 	delete(schema, "$id")
 	delete(schema, "$comment")
 	delete(schema, "deprecated")
+	delete(schema, "readOnly")
+	delete(schema, "writeOnly")
+	delete(schema, "cache_control")
+	delete(schema, "~standard")
+	if raw, ok := schema["examples"]; ok {
+		if _, hasExample := schema["example"]; !hasExample {
+			var list []json.RawMessage
+			if json.Unmarshal(raw, &list) == nil && len(list) > 0 {
+				schema["example"] = list[0]
+			}
+		}
+		delete(schema, "examples")
+	}
 	if raw, ok := schema["const"]; ok {
 		var decoded any
 		if err := json.Unmarshal(raw, &decoded); err != nil {

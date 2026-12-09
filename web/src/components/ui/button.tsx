@@ -50,7 +50,8 @@ export function Button({
   type = 'button',
   ...props
 }: ButtonProps) {
-  const classes = twMerge(buttonVariants({ variant, size }), className)
+  const base = buttonVariants({ variant, size })
+  const classes = className ? twMerge(base, className) : base
   if (asChild) {
     return (
       <Slot.Root className={classes} {...props}>
