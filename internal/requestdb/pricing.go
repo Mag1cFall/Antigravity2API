@@ -31,6 +31,9 @@ var argon = []price{{input: 2, cached: 0.10, output: 10}, {from: gemini4Raise, i
 // flash38Raise 是 Gemini API 定价页 Gemini 3.8 Flash 涨价生效的时刻（2027-01-01 太平洋时间）
 var flash38Raise = time.Date(2027, 1, 1, 0, 0, 0, 0, time.FixedZone("PST", -8*3600))
 
+// neon 是 Gemini API 付费层 Gemini 4 Neon 的标准价
+var neon = []price{{input: 3, cached: 0.15, output: 15}}
+
 // hydrogen 是 Gemini API 付费层 Gemini 4 Hydrogen 的标准价
 var hydrogen = []price{{input: 1.50, cached: 0.075, output: 7.50}}
 
@@ -48,11 +51,14 @@ var prices = map[string][]price{
 	"gpt-oss-120b":      {{input: 0.09, cached: 0.09, output: 0.36}},
 	"gemini-4-carbon":   carbon,
 	"gemini-4-argon":    argon,
+	"gemini-4-neon":     neon,
 	"gemini-4-hydrogen": hydrogen,
 	// gemini-pro-orchestrator 是官方目录中的 Orchestrator (Carbon)，以 Carbon 为主、部分步骤交给 Hydrogen，按 Carbon 计
 	"gemini-pro-orchestrator": carbon,
 	// gemini-pro-orchestrator-argon 是官方目录中的 Orchestrator (Argon)，按 Argon 计
 	"gemini-pro-orchestrator-argon": argon,
+	// gemini-pro-orchestrator-neon 是官方目录中的 Orchestrator (Neon)，按 Neon 计
+	"gemini-pro-orchestrator-neon": neon,
 	// gemini-flash-worker-agy 是官方目录中的 Gemini 4 Hydrogen (Orchestrator)，按 Hydrogen 计
 	"gemini-flash-worker-agy": hydrogen,
 	// gemini-3.8-flash 是 Gemini API 付费层 Gemini 3.8 Flash 的标准价，到 2026-12-31 为止与 2027-01-01 起各一档
