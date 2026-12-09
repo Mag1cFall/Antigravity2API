@@ -2,21 +2,22 @@ package app
 
 import "time"
 
-// quotaPollCap 是定时额度刷新检查配置变更的最长休眠间隔，确保运行期调小或关闭 QUOTA_REFRESH_INTERVAL 在 1 分钟内生效
+// quotaPollCap 为定时额度刷新等待配置变更的最长休眠时长，使运行期调小或关闭 QUOTA_REFRESH_INTERVAL 在 1 分钟内生效
 const quotaPollCap = time.Minute
 
-// quotaScheduler 在一个 QUOTA_REFRESH_INTERVAL 周期内将全部账户的定时额度刷新均匀错峰，每次只调度最久未刷新的 1 个账户
+// quotaScheduler 在一个 QUOTA_REFRESH_INTERVAL 周期内按账户数均匀错峰调度定时额度刷新，每次返回最久未刷新的 1 个账户
 type quotaScheduler struct {
 	lastRun       map[string]time.Time
 	lastTick      time.Time
 	lastHousekeep time.Time
 }
 
+// newQuotaScheduler 创建空的定时额度错峰调度器
 func newQuotaScheduler() *quotaScheduler {
 	return &quotaScheduler{lastRun: make(map[string]time.Time)}
 }
 
-// next 返回当前时刻应刷新的唯一账户 ID；若尚未到下次调度时刻，返回空 ID 与建议休眠时长
+// next 返回当前时刻应刷新的唯一账户 ID；尚未到达下次调度时刻时返回空 ID 与建议休眠时长
 func (q *quotaScheduler) next(now time.Time, interval time.Duration, accounts []string) (string, time.Duration) {
 	if interval <= 0 || len(accounts) == 0 {
 		return "", quotaPollCap
@@ -41,7 +42,6 @@ func (q *quotaScheduler) next(now time.Time, interval time.Duration, accounts []
 		}
 	}
 
-	// 挑选最久未刷新的账户（从未刷新过的零值最优先，并列时按账户列表顺序）
 	chosen := ""
 	var oldest time.Time
 	for _, id := range accounts {
@@ -51,9 +51,6 @@ func (q *quotaScheduler) next(now time.Time, interval time.Duration, accounts []
 			oldest = t
 		}
 	}
-	if chosen == "" {
-		return "", quotaPollCap
-	}
 	if !oldest.IsZero() {
 		if remain := interval - now.Sub(oldest); remain > 0 {
 			return "", min(remain, quotaPollCap)
@@ -62,7 +59,7 @@ func (q *quotaScheduler) next(now time.Time, interval time.Duration, accounts []
 	return chosen, 0
 }
 
-// markRefreshed 记录该账户已完成本次定时额度刷新
+// markRefreshed 记录该账户已发出本次定时额度读取，并推进全局步长计时
 func (q *quotaScheduler) markRefreshed(id string, now time.Time) {
 	q.lastRun[id] = now
 	q.lastTick = now
@@ -74,7 +71,6 @@ func (q *quotaScheduler) shouldHousekeep(now time.Time, interval time.Duration, 
 		return false
 	}
 	if q.lastHousekeep.IsZero() {
-		// 首轮等全部账户至少刷新过一次后再执行，避免在启动 1 分钟时与首轮刷新叠加
 		for _, id := range accounts {
 			if q.lastRun[id].IsZero() {
 				return false

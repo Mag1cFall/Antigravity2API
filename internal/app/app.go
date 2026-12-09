@@ -317,11 +317,10 @@ func (s *server) readAccountQuota(ctx context.Context, id string) {
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
 	started := time.Now()
-	if err := s.deps.Service.RefreshQuota(ctx, id); err != nil {
+	if err := s.deps.Service.RefreshQuota(ctx, id); err != nil && ctx.Err() == nil {
 		slog.WarnContext(ctx, "读取额度摘要失败 | 错误="+err.Error(), "source", id)
-		return
+		slog.Info(fmt.Sprintf("额度刷新完成 | 失败=1 | 耗时=%s", time.Since(started).Round(time.Millisecond)), "source", "service")
 	}
-	slog.InfoContext(ctx, fmt.Sprintf("额度刷新完成 | 耗时=%s", time.Since(started).Round(time.Millisecond)), "source", id)
 }
 
 // readQuotas 在进行中的账户池刷新结束后读取全部账户的额度，返回读取失败的账户及原因
